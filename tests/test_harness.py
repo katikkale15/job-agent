@@ -136,3 +136,60 @@ def test_a_task_you_stop_ends_at_its_next_step(tmp_path):
         with trace.step("Tailoring the resume"):
             raise AssertionError("a stopped task doesn't start its next step")
     stopping.watch(None)
+
+
+def test_a_usage_limit_puts_the_task_back_and_pauses(tmp_path, monkeypatch):
+    """A long run that meets your plan's limit waits and continues, instead of failing every job left."""
+    from job_agent import llm, worker
+    from job_agent.tracker import Tracker
+
+    tracker = Tracker(tmp_path / "t.db")
+    first = tracker.add_task("refresh")
+    tracker.add_task("refresh")
+    task = tracker.claim_task()
+
+    class Ctx:
+        pass
+
+    ctx = Ctx()
+    ctx.tracker = tracker
+    monkeypatch.setattr(worker, "_paused_until", [0.0])
+
+    def hit(_):
+        raise llm.UsageLimit("Claude Code: You've hit your limit · resets 3pm")
+
+    worker.finish(task, ctx, lambda *_: None, hit)
+    again = next(t for t in tracker.tasks(10) if t["id"] == first)
+    assert again["status"] == "queued" and "usage limit" in again["result"]
+    assert worker.paused()
+    assert llm.USAGE_LIMIT.search("Claude AI usage limit reached|1798070400")
+    assert not llm.USAGE_LIMIT.search("Claude Code failed (exit 1): not signed in")
+
+
+def test_parallel_prepares_take_only_jobs_on_coded_systems(tmp_path):
+    from job_agent.tracker import Tracker
+
+    tracker = Tracker(tmp_path / "t.db")
+    tracker.add_lead("https://careers.example.com/jobs/1", "s", "Ex", "Data Intern", "NYC", ats="other")
+    tracker.add_lead("https://job-boards.greenhouse.io/acme/jobs/2", "s", "Acme", "Data Intern", "NYC", ats="greenhouse")
+    other, coded = (j["id"] for j in sorted(tracker.all(), key=lambda j: j["id"]))
+    tracker.add_task("prepare", other)
+    tracker.add_task("prepare", coded)
+    task = tracker.claim_task(kinds=("prepare",), ats=("greenhouse", "lever"))
+    assert task["job_id"] == coded
+    assert tracker.claim_task(kinds=("prepare",), ats=("greenhouse", "lever")) is None
+
+
+def test_a_captcha_ends_the_run_instead_of_going_back_to_the_model(tmp_path):
+    import pytest
+    from job_agent import web
+
+    def ask_user(question):
+        raise web.Captcha(question)
+
+    tools = [Tool("ask_user", "", schema({"question": {"type": "string"}}), ask_user)]
+    model = ScriptedModel([{"role": "assistant", "tool_calls": [call("ask_user", {"question": "CAPTCHA here"}, "1")]},
+                           {"role": "assistant", "tool_calls": [call("ask_user", {"question": "again"}, "2")]}])
+    with pytest.raises(web.Captcha):
+        AgentRun(model, "system", tools, tmp_path / "trace.jsonl").run("go")
+    assert len(model.seen) == 1  # Asked once, never retried.

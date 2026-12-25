@@ -340,6 +340,12 @@ def fill_field(page, field: dict, value, files: dict) -> None:
         holder.locator('[data-automation-id="file-upload-successful"], '
                        f'[data-automation-id="file-upload-item"]:has-text("{path.name}")').first.wait_for(timeout=30000)
         settle(page)
+        letter = files.get("cover_letter")
+        if key == "resume-upload" and letter and letter != path:
+            # No letter field on Workday: the resume upload takes the letter as a second file.
+            holder.locator('input[data-automation-id="file-upload-input-ref"]').set_input_files(str(letter))
+            holder.locator(f'[data-automation-id="file-upload-item"]:has-text("{letter.name}")').first.wait_for(timeout=30000)
+            settle(page)
         return
     if widget == "radio":
         inputs = holder.locator("input[type=radio]")

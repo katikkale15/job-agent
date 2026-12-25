@@ -98,3 +98,28 @@ def test_a_section_filled_in_the_wrong_field_still_typesets(tmp_path):
     tex = latex.resume_tex(doc, {"name": "Jane Doe", "email": "j@x.org"}, 1)
     assert "Best Paper, 2025" in tex and r"\section{Empty}" not in tex
     assert latex.compile_pdf(tex, tmp_path / "r.pdf") >= 1
+
+
+def test_the_trimmer_keeps_the_bullet_behind_a_number_the_summary_states():
+    from job_agent import latex
+
+    doc = {"sections": [
+        {"kind": "paragraph", "title": "Summary", "text": "Rebuilt a pipeline (throughput up over 200%)."},
+        {"kind": "entries", "title": "Experience", "entries": [{"title": "Data Scientist", "bullets": [
+            "Built regression models on valve data", "Rebuilt the pipeline, increasing throughput by over 200%"]}]}]}
+    assert latex.trim_once(doc) is not None
+    assert doc["sections"][1]["entries"][0]["bullets"] == ["Rebuilt the pipeline, increasing throughput by over 200%"]
+
+
+def test_projects_go_before_every_role_is_cut_to_one_bullet():
+    from job_agent import latex
+
+    two = lambda name: {"title": name, "bullets": [f"{name} first", f"{name} second"]}  # noqa: E731
+    doc = {"sections": [
+        {"kind": "entries", "title": "Experience", "entries": [two("Job A"), two("Job B")]},
+        {"kind": "entries", "title": "Projects", "entries": [two("P1"), two("P2"), two("P3"), two("P4")]}]}
+    assert latex.trim_once(doc) == "P4"
+    assert latex.trim_once(doc) == "P3"
+    assert [len(e["bullets"]) for e in doc["sections"][0]["entries"]] == [2, 2]
+    latex.trim_once(doc)  # Two projects stay: now bullets go.
+    assert len(doc["sections"][1]["entries"]) == 2

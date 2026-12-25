@@ -198,6 +198,8 @@ class AgentRun:
         except StopRun:
             raise
         except Exception as error:  # noqa: BLE001 - the model decides how to recover.
+            if getattr(error, "halts", False):
+                raise  # Not for the model to retry: web.Captcha ends the run (Port Authority asked 15 minutes).
             if tool.guard and isinstance(error, ValueError):
                 trace.check(tool.guard, False, f"Refused {what}: {error}")
             return {"ok": False, "error": f"{type(error).__name__}: {error}"[:1500]}

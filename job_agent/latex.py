@@ -49,7 +49,7 @@ def preamble(pages: int = 1) -> str:
 # Characters models produce that the resume font can't print (they'd vanish).
 LOOKALIKES = {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2212": "-", "\u00ad": "-",
               "\u00a0": " ", "\u202f": " ", "\u2009": " ", "\u200b": "", "\u2060": ""}
-SYMBOLS = {"–": "--", "—": "---", "•": r"\textbullet{}", "·": r"\textperiodcentered{}", "…": r"\ldots{}", "→": r"$\rightarrow$",
+SYMBOLS = {"₹": "INR~", "–": "--", "—": "---", "•": r"\textbullet{}", "·": r"\textperiodcentered{}", "…": r"\ldots{}", "→": r"$\rightarrow$",
            "≥": r"$\geq$", "≤": r"$\leq$", "×": r"$\times$", "~": r"\textasciitilde{}"}
 
 
@@ -379,29 +379,85 @@ def page_fill(pdf: Path) -> float:
     return round((height - min(lowest)) / height, 3) if lowest else 0.0
 
 
-def trim_once(doc: dict) -> str | None:
+def sole_carriers(doc: dict, keywords: list) -> set:
+    """ids of the bullets that are the only line holding one of the posting's keywords."""
+    from . import ats_score
+
+    lines = [b for s_ in doc["sections"] if s_["kind"] == "entries" for e in s_["entries"] for b in e["bullets"]]
+    lines += [s_.get("text", "") for s_ in doc["sections"] if s_["kind"] != "entries"]
+    lines += [f'{k.get("label", "")} {" ".join(k.get("items", []) if isinstance(k.get("items"), list) else [str(k.get("items", ""))])}'
+              for s_ in doc["sections"] if s_["kind"] == "skills" for k in s_.get("skills", [])]
+    lines += [str(i) for s_ in doc["sections"] if s_["kind"] == "list" for i in s_.get("items", [])]
+    cleaned = [ats_score.clean(str(line)) for line in lines]
+    sole = set()
+    for keyword in keywords:
+        holders = [i for i, text in enumerate(cleaned) if ats_score.found(keyword, text)]
+        if len(holders) == 1 and holders[0] < len(lines) and isinstance(lines[holders[0]], str):
+            bullet_count = sum(len(e["bullets"]) for s_ in doc["sections"] if s_["kind"] == "entries" for e in s_["entries"])
+            if holders[0] < bullet_count:
+                sole.add(id(lines[holders[0]]))
+    # A number the summary states ("throughput up over 200%") needs a bullet below that shows it:
+    # the bullet that alone carries it is kept, or the summary claims what the page doesn't back.
+    bullets = [b for s_ in doc["sections"] if s_["kind"] == "entries" for e in s_["entries"] for b in e["bullets"]]
+    summary = " ".join(s_.get("text", "") for s_ in doc["sections"] if s_["kind"] == "paragraph")
+    for number in set(re.findall(r"\d[\d,.]*\+?%?", summary)):
+        holders = [b for b in bullets if re.search(rf"(?<![\d.]){re.escape(number)}(?![\d])", b)]
+        if len(holders) == 1:
+            sole.add(id(holders[0]))
+    return sole
+
+
+def trim_once(doc: dict, keywords: list | None = None) -> str | None:
     """Remove the least relevant line (items are ordered most relevant first).
-    Returns what was removed, or None when nothing sensible is left to cut."""
+    Returns what was removed, or None when nothing sensible is left to cut. With the posting's
+    keywords, a bullet that is the only place one of them appears is passed over for the next
+    least relevant: cutting it lost the keyword (ATS scores fell after tailoring)."""
     sections = doc["sections"]
+    sole = sole_carriers(doc, keywords or [])
+
+    def drop_bullet(hit):
+        if not hit:
+            return None
+        bullets = sections[hit[1]]["entries"][hit[2]]["bullets"]
+        spare = next((k for k in range(len(bullets) - 1, -1, -1) if id(bullets[k]) not in sole), len(bullets) - 1)
+        return bullets.pop(spare)
 
     def longest_entry(keep):
         found = [(len(e["bullets"]), i, j) for i, s_ in enumerate(sections) if s_["kind"] == "entries"
                  for j, e in enumerate(s_["entries"]) if len(e["bullets"]) > keep]
         return max(found) if found else None
 
+    summary = " ".join(s_.get("text", "") for s_ in sections if s_["kind"] == "paragraph")
+    cites = re.search(r"paper|publication|published|author", summary, re.I)
+
     def longest_list(keep):
+        # Publications stay whole when the summary counts them ("authored two peer-reviewed papers").
         found = [(len(s_["items"]), i) for i, s_ in enumerate(sections)
-                 if s_["kind"] == "list" and len(s_["items"]) > keep]
+                 if s_["kind"] == "list" and len(s_["items"]) > keep
+                 and not (cites and re.search(r"publication|paper", s_.get("title") or "", re.I))]
         return max(found) if found else None
 
     def skills_beyond(keep):
         return next((s_ for s_ in reversed(sections) if s_["kind"] == "skills" and len(s_["skills"]) > keep), None)
 
+    def drop_project():
+        for s_ in reversed(sections):
+            if s_["kind"] == "entries" and re.search(r"project|portfolio", s_.get("title") or "", re.I) \
+                    and len(s_["entries"]) > 2:
+                spare = next((k for k in range(len(s_["entries"]) - 1, 1, -1)
+                              if not any(id(b) in sole for b in s_["entries"][k]["bullets"])), None)
+                if spare is not None:
+                    return s_["entries"].pop(spare)["title"]
+        return None
+
     steps = [
-        lambda: (lambda hit: hit and sections[hit[1]]["entries"][hit[2]]["bullets"].pop())(longest_entry(2)),
+        lambda: drop_bullet(longest_entry(2)),
         lambda: (lambda sec: sec and sec["skills"].pop()["label"])(skills_beyond(3)),
         lambda: (lambda hit: hit and sections[hit[1]]["items"].pop())(longest_list(2)),
-        lambda: (lambda hit: hit and sections[hit[1]]["entries"][hit[2]]["bullets"].pop())(longest_entry(1)),
+        # Then whole projects, least relevant first, before every role is shaved to one bullet:
+        # ten entries of one bullet each read thin and lose the evidence a reader looks for.
+        lambda: drop_project(),
+        lambda: drop_bullet(longest_entry(1)),
         lambda: (lambda hit: hit and sections[hit[1]]["items"].pop())(longest_list(1)),
         lambda: (lambda sec: sec and sec["skills"].pop()["label"])(skills_beyond(2)),
     ]
@@ -416,7 +472,8 @@ def trim_once(doc: dict) -> str | None:
     return None
 
 
-def fit(doc: dict, contact: dict, pages: int, output: Path, limit: int = 40) -> tuple[dict, int, list[str]]:
+def fit(doc: dict, contact: dict, pages: int, output: Path, limit: int = 40,
+        keywords: list | None = None) -> tuple[dict, int, list[str]]:
     """Typeset, then cut the least relevant lines until it fits the page limit."""
     import copy
 
@@ -431,7 +488,7 @@ def fit(doc: dict, contact: dict, pages: int, output: Path, limit: int = 40) -> 
     # (about 5 typesets instead of one per cut line, the same resume as cutting one at a time).
     versions, removed, work = [doc], [], copy.deepcopy(doc)
     while len(removed) < limit:
-        cut = trim_once(work)
+        cut = trim_once(work, keywords)
         if cut is None:
             break
         removed.append(cut if isinstance(cut, str) else str(cut))

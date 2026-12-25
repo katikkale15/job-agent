@@ -165,6 +165,9 @@ def walk_submit(job_id, ctx, ask, log, system, packet, page, back_to_you) -> str
         result = {"status": "needs_you", "detail": f"{error.label}: {error.problem}"}
     except Exception as error:  # noqa: BLE001 - before or after the click; the status says which.
         result = {"status": "needs_you", "detail": f"{type(error).__name__}: {error}"[:500]}
+    if result.get("captcha"):
+        packet["apply_yourself"] = "The site showed a CAPTCHA at submit, so Job Agent stopped."
+        packets.store(packet)
     if tracker.get(job_id)["status"] == "submitting":
         return finish(job_id, ctx, packet, page, result, log)
     if result["status"] == "new_questions":

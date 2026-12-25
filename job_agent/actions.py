@@ -36,6 +36,12 @@ def approve(tracker, settings, job_id: int) -> None:
     packets.store(packet)
     answers.remember_approved(packet["answers"])
     tracker.move(job_id, "prepared", "approved", company_id=packet["job"]["company_id"])
+    prefs = config.load_profile().get("preferences") or {}
+    from . import people
+
+    if (prefs.get("people_when") == "approved" and people.wanted({"preferences": prefs})[0]
+            and not (packet.get("people") or {}).get("people")):
+        tracker.add_task("people", job_id)  # Who to reach out to, now that you're applying.
 
 
 def edit_answer(tracker, job_id: int, key: str, value, remember: bool = False) -> None:
@@ -216,6 +222,36 @@ def set_work_authorization(tracker, choice: str) -> dict:
     save_profile(tracker, "profile.yaml", content.rstrip() + "\n\n# Set on the Profile page.\n"
                  + yaml.safe_dump({"work_authorization": auth}, sort_keys=False, allow_unicode=True))
     return auth
+
+
+SCHOOL_NOTE = "# School dates, set on the Approval queue page."
+
+
+def set_school_dates(tracker, dates: list[tuple[str, str]]) -> tuple[int, int]:
+    """Your degrees' start and end dates ("September 2026", "May 2028"), in your resume's order,
+    written to profile.yaml's education (a list there replaces the resume's, so the whole list
+    goes in), then filled into every prepared application that was waiting on them."""
+    degrees = [dict(d) for d in (config.load_profile().get("education") or [])]
+    for degree, (start, end) in zip(degrees, dates):
+        degree["start"], degree["graduation"] = start or degree.get("start"), end or degree.get("graduation")
+    path = config.PROFILE_DIR / "profile.yaml"
+    # An education block saved here before is replaced: its key line and the lines under it
+    # (indented, or list items), up to the next top-level key or comment.
+    kept, inside = [], False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line == SCHOOL_NOTE:
+            continue
+        if line.startswith("education:"):
+            inside = True
+            continue
+        if inside and (line.startswith((" ", "-")) or not line.strip()):
+            continue
+        inside = False
+        kept.append(line)
+    content = "\n".join(kept)
+    save_profile(tracker, "profile.yaml", content.rstrip() + "\n\n" + SCHOOL_NOTE + "\n"
+                 + yaml.safe_dump({"education": degrees}, sort_keys=False, allow_unicode=True))
+    return packets.fill_from_profile(tracker)
 
 
 def save_profile(tracker, name: str, content: str) -> None:

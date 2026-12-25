@@ -147,6 +147,41 @@ def cmd_history(args) -> None:
                   f"{(job['company'] or '')[:24]:<24} {(job['title'] or '')[:40]}")
 
 
+def cmd_ats(args) -> None:
+    """Score your master resume (and a resume PDF, if given) on any posting's keywords."""
+    import sys
+
+    from . import ats_score, latex, llm
+    from .sources import html_to_text, http
+
+    source = args.posting
+    if source == "-":
+        posting = sys.stdin.read()
+    elif source.startswith(("http://", "https://")):
+        with http() as client:  # A page that needs JavaScript comes back thin: save its text to a file instead.
+            response = client.get(source)
+            response.raise_for_status()
+            posting = html_to_text(response.text)
+    else:
+        posting = Path(source).read_text(encoding="utf-8")
+    if len(posting.split()) < 80:
+        raise SystemExit("That posting has under 80 words of text. Copy the posting into a .txt file and pass "
+                         "that (or - to read it from standard input).")
+    model = llm.client(config.Settings.from_env(require_model=False))
+    if model is None:
+        raise SystemExit(llm.NOT_SET_UP)
+    keywords = ats_score.keywords_for(model, posting, args.title or "")
+    master = config.read_master_resume()
+    pdf = args.resume
+    text = ats_score.pdf_text(pdf) if pdf else master
+    doc = latex.from_markdown(master)
+    result = ats_score.compare(keywords, master, text, pdf, doc.get("sections") or [],
+                               config.load_profile().get("contact") or {})
+    if result is None:
+        raise SystemExit("No keywords came back for that posting.")
+    print(ats_score.report(result))
+
+
 def cmd_dashboard(args) -> None:
     from .dashboard import serve
 
@@ -250,6 +285,10 @@ def main() -> None:
     hist.add_argument("action", choices=["list", "import", "export"])
     hist.add_argument("file", nargs="?", help="CSV to import, or where to export.")
     hist.add_argument("--status-column", help="The sheet column with your statuses.")
+    ats = sub.add_parser("ats", help="ATS keyword match of your resume against any posting.")
+    ats.add_argument("posting", help="The posting: a .txt file, a URL, or - for standard input.")
+    ats.add_argument("--resume", help="A resume PDF to score after your master resume (default: only the master).")
+    ats.add_argument("--title", help="The job title, if the posting text doesn't say it.")
     dash = sub.add_parser("dashboard", help="Open the local dashboard (starts the worker).")
     dash.add_argument("--port", type=int, default=8770)
     sub.add_parser("worker", help="Run queued tasks (the dashboard starts this for you).")
@@ -268,6 +307,7 @@ def main() -> None:
         "prepare": cmd_prepare,
         "resumes": cmd_resumes,
         "history": cmd_history,
+        "ats": cmd_ats,
         "dashboard": cmd_dashboard,
         "worker": cmd_worker,
         "demo": cmd_demo,

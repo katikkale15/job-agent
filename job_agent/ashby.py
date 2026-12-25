@@ -40,7 +40,10 @@ TAG_JS = r"""
       .filter((c) => !c.closest('.ashby-application-form-input-yesno'));
     const labelOf = (input) => tidy(document.querySelector(`label[for="${CSS.escape(input.id)}"]`)?.innerText || input.name);
     let kind = 'text', widget, options = [];
-    if (box.querySelector('.ashby-application-form-input-yesno')) {
+    if (box.querySelector('input[type=tel]')) {
+      // A phone box carries optional SMS/WhatsApp consent radios: the field is the number.
+      kind = 'text'; widget = 'phone';
+    } else if (box.querySelector('.ashby-application-form-input-yesno')) {
       kind = 'select'; widget = 'yesno'; options = ['Yes', 'No'];
     } else if (radios.length) { kind = 'select'; widget = 'radio'; options = radios.map(labelOf); }
     else if (checks.length) { kind = 'multiselect'; widget = 'checkbox'; options = checks.map(labelOf); }
@@ -200,6 +203,9 @@ def fill_field(page, field: dict, value, files: dict) -> None:
         button.click()
         if button.get_attribute("aria-pressed") != "true":
             raise FillError(field["key"], field["label"], "yes/no didn't stick")
+        return
+    if widget == "phone":
+        type_into(holder.locator("input[type=tel]").first, str(value), field)
         return
     if widget in ("radio", "checkbox"):
         values = value if isinstance(value, list) else [value]

@@ -108,3 +108,30 @@ def consistency(packet: dict, profile: dict) -> list[str]:
         if email not in text:
             problems.append("The tailored resume doesn't show your profile email.")
     return problems
+
+
+def fill_from_profile(tracker, statuses=("prepared", "needs_you")) -> tuple[int, int]:
+    """Blank answers your profile can now give (after you add school dates, say), filled in every
+    prepared application: (answers filled, applications changed). Answers you or the model gave
+    stay as they are, and an approved application isn't touched: its approval covers its answers."""
+    filled = changed = 0
+    profile = config.load_profile()
+    for job in tracker.with_status(*statuses):
+        packet = load(job)
+        if not packet:
+            continue
+        here = config.for_job(profile, job)
+        count = 0
+        for answer in packet["answers"]:
+            if answer.get("value") not in (None, "", []) or answer.get("source") not in ("blank", None):
+                continue
+            hit = from_profile({**answer}, here, packet["job"])
+            if hit:
+                answer["value"], answer["source"], answer["note"] = hit[0], "profile", "Filled from your profile."
+                count += 1
+        if count:
+            store(packet)
+            filled, changed = filled + count, changed + 1
+            if job["status"] == "needs_you" and not missing(packet) and "question" in (job["reason"] or "").lower():
+                tracker.move(job["id"], "needs_you", "prepared", reason="Ready for your review.")
+    return filled, changed

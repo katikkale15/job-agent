@@ -14,7 +14,8 @@ and applies only after you approve.
 
 ## What it does
 
-- **Finds** jobs in the fields you pick, from internships to senior roles: the SimplifyJobs internship and new-grad lists (software, data & AI, hardware, quant, product), plus every role on the job boards of the companies on those lists, refreshed in a few minutes.
+- **Finds** jobs in the fields you pick, from internships to senior roles: the SimplifyJobs and vanshb03 internship and new-grad lists, the roles @zero2sudo shares (from the community's daily list), plus every role on the job boards of the companies on those lists, refreshed in a few minutes.
+- **Scores your resume like an ATS search would**: the posting's keywords, required and preferred, matched against your master resume and against the text pulled out of the tailored PDF, so you see the before and after, what tailoring cut, what's missing, and whether the PDF parses cleanly. `job-agent ats` does the same for any posting.
 - **Discovers** companies you've never heard of. Most jobs, especially at startups, are never posted on LinkedIn, so Claude searches the job sites companies hire through (Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, BambooHR, Jobvite, JazzHR and iCIMS) for your roles, and every board it finds is read on each refresh from then on.
 - **Never counts a job twice:** the same role on two boards is one job, and jobs you've already applied to (even when your job sheet says "MLE" and the posting says "Machine Learning Engineer Intern") are set aside, with the reason shown.
 - **Ranks** every job against what you're looking for: free keyword scores for all of them, then Claude scores the best 120. Search the list, page through it, or set a job aside with one click.

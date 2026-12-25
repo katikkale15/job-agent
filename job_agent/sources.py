@@ -13,9 +13,10 @@ import html
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit
 
-from . import config, filters
+from . import config, filters, salary
 from .ats import identify
 from .tracker import job_key, normalize
 from .companies import Companies, reassign
@@ -53,11 +54,40 @@ def chosen_fields(profile: dict) -> list[str]:
     return fields or ALL_FIELDS
 
 
-def http():
+def http(polite: bool = False):
+    """polite: a site answering 429 (Too Many Requests) is asked again after the wait it names
+    (or 15, 30, 45 seconds), so one busy Workday doesn't fail a run of its postings. Refresh
+    doesn't wait: it skips a refusing site's boards until next time."""
     import httpx
 
-    return httpx.Client(timeout=30, follow_redirects=True,
+    transport = Polite() if polite else None
+    return httpx.Client(timeout=30, follow_redirects=True, transport=transport,
                         headers={"User-Agent": "job-agent (personal job search)"})
+
+
+def _polite_transport():
+    import time
+
+    import httpx
+
+    class Polite(httpx.HTTPTransport):
+        TRIES = 4
+
+        def handle_request(self, request):
+            for attempt in range(self.TRIES):
+                response = super().handle_request(request)
+                if response.status_code != 429 or attempt == self.TRIES - 1:
+                    return response
+                after = response.headers.get("retry-after", "")
+                wait = min(60, int(after)) if after.isdigit() else 15 * (attempt + 1)
+                response.close()
+                time.sleep(wait)
+            return response
+    return Polite
+
+
+def Polite():  # noqa: N802 - built on first use, so importing this module doesn't import httpx.
+    return _polite_transport()()
 
 
 def fetch_cached(client, url: str, name: str):
@@ -104,6 +134,111 @@ def simplify_jobs(client, fields: list[str]) -> list[dict]:
                             "degrees": item.get("degrees") or [],
                             "sponsorship": item.get("sponsorship")},
             })
+    return jobs
+
+
+# Community lists in Simplify's JSON format, without its category field (titles decide the field).
+# Their links are short links (go.vansh.nyc/…); each is resolved once and kept, so the job's real
+# application system is known and the same posting on Simplify's list is recognized as one job.
+VANSH = "https://raw.githubusercontent.com/vanshb03/{repo}/dev/.github/scripts/listings.json"
+VANSH_LISTS = {
+    "vansh-intern": ("Summer2027-Internships", "internship", "2027"),
+    "vansh-newgrad": ("New-Grad-2027", "full_time", None),
+}
+# Roles shared in @zero2sudo's Instagram stories, kept as a list by the community (refreshed daily).
+ZERO2SUDO = "https://raw.githubusercontent.com/officialjackliu/zero2sudo-jobs/main/jobs.json"
+ZERO2SUDO_DAYS = 45  # The list keeps every role it ever saw; older ones are mostly filled.
+SHORT_LINKS = ("go.vansh.nyc",)
+
+
+def extra_lists() -> list[str]:
+    """The community lists read besides Simplify's; JOB_LISTS (comma-separated) narrows them."""
+    import os
+
+    chosen = os.environ.get("JOB_LISTS", "").strip()
+    known = [*VANSH_LISTS, "zero2sudo"]
+    return known if not chosen else [n for n in (s.strip() for s in chosen.split(",")) if n in known]
+
+
+def resolve_links(client, urls: list[str]) -> dict[str, str]:
+    """short link -> where it leads, kept in the cache for good (a short link never moves).
+    One that can't be followed stays as it is: preparing opens it in the browser instead."""
+    store = CACHE / "short-links.json"
+    known = json.loads(store.read_text(encoding="utf-8")) if store.exists() else {}
+    todo = sorted({u for u in urls if u not in known})
+
+    def follow(url: str) -> tuple[str, str | None]:
+        try:
+            response = client.head(url, follow_redirects=False)
+            if response.status_code in (405, 501):
+                response = client.get(url, follow_redirects=False)
+            target = response.headers.get("location")
+            return url, target if target and target.startswith("http") and response.is_redirect else None
+        except Exception:  # noqa: BLE001 - one dead link shouldn't stop a refresh.
+            return url, None
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for url, target in pool.map(follow, todo):
+                if target:
+                    known[url] = target
+        CACHE.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps(known, indent=0), encoding="utf-8")
+    return {u: known.get(u, u) for u in urls}
+
+
+def vansh_jobs(client, fields: list[str], keep=None) -> list[dict]:
+    jobs = []
+    for site, (repo, job_type, year) in VANSH_LISTS.items():
+        if site not in extra_lists():
+            continue
+        for item in fetch_cached(client, VANSH.format(repo=repo), site):
+            if not item.get("is_visible", True) or not item.get("url") or not matches_field(item.get("title"), fields):
+                continue
+            season = item.get("season")
+            # The internship list is for 2027; only its summer roles are certainly Summer 2027.
+            terms = [f"{season} {year}"] if year and season == "Summer" else []
+            job = {
+                "site": site, "url": item["url"], "company": item.get("company_name") or "",
+                "title": item.get("title") or "", "location": "; ".join(item.get("locations") or []),
+                "job_type": job_type, "posted_at": epoch_iso(item.get("date_posted")),
+                "active": bool(item.get("active")),
+                "details": {"source_id": item.get("id"), "locations": item.get("locations") or [],
+                            "terms": terms, "sponsorship": item.get("sponsorship")},
+            }
+            # Resolving links costs a request each: only for open postings you'd keep.
+            if job["active"] and keep and not keep(job):
+                continue
+            jobs.append(job)
+    short = [j["url"] for j in jobs if j["active"] and urlsplit(j["url"]).hostname in SHORT_LINKS]
+    where = resolve_links(client, short) if short else {}
+    for job in jobs:
+        job["url"] = where.get(job["url"], job["url"])
+    return jobs
+
+
+def zero2sudo_jobs(client, fields: list[str]) -> list[dict]:
+    if "zero2sudo" not in extra_lists():
+        return []
+    cutoff = (datetime.now(UTC) - timedelta(days=ZERO2SUDO_DAYS)).date().isoformat()
+    jobs = []
+    for item in fetch_cached(client, ZERO2SUDO, "zero2sudo"):
+        url, title = (item.get("apply_url") or "").strip(), (item.get("position") or "").strip()
+        # A bare domain ("https://jobs.lever.co") is a link the story didn't show in full.
+        if not url.startswith("http") or not urlsplit(url).path.strip("/") or not title:
+            continue
+        if (item.get("date_seen") or "") < cutoff or not matches_field(title, fields):
+            continue
+        jobs.append({
+            "site": "zero2sudo", "url": url, "company": item.get("company") or "", "title": title,
+            "location": item.get("location") or "",
+            "job_type": "internship" if item.get("type") == "internship" else "full_time",
+            "posted_at": f"{item['date_seen']}T00:00:00+00:00" if item.get("date_seen") else None,
+            "active": True,
+            "details": {"locations": [item["location"]] if item.get("location") else [],
+                        "list_note": (item.get("notes") or "")[:500],
+                        **({"salary": pay} if (pay := salary.find(str(item.get("salary") or ""))) else {})},
+        })
     return jobs
 
 
@@ -476,6 +611,17 @@ def refresh(tracker, profile: dict, boards: bool = False, log=print, progress=No
     with http() as client:
         jobs = simplify_jobs(client, [f for f in fields if f in FIELDS])
         log(f"Simplify lists: {len(jobs)} postings ({', '.join(FIELDS[f][0] if f in FIELDS else 'other roles' for f in fields)})")
+        # Simplify's first: the same posting on a community list is then a duplicate, not a new job.
+        for name, read in (("vanshb03 lists", lambda: vansh_jobs(client, fields, keep)),
+                           ("zero2sudo list", lambda: zero2sudo_jobs(client, fields))):
+            try:
+                more = read()
+            except Exception as error:  # noqa: BLE001 - a community list being down shouldn't stop a refresh.
+                log(f"{name}: couldn't be read ({str(error).splitlines()[0][:160]})")
+                continue
+            if more:
+                log(f"{name}: {len(more)} postings")
+            jobs += more
         names = {(job_ats(j), board_of(j)): j["company"] for j in jobs}
         ingest(tracker, companies, jobs, fields, counts, keep)
         settle("Job lists read")
@@ -548,6 +694,6 @@ def apply_filters(tracker, profile: dict) -> int:
             tracker.update(job["id"], status="filtered_out", reason=reason)
             moved += 1
         elif not reason and job["status"] == "filtered_out" and not (job["reason"] or "").startswith(
-                ("Company cap", "Active-application", "Paused", "Posting says")):
+                ("Company cap", "Active-application", "Paused", "Posting says", "Local pre-check")):
             tracker.update(job["id"], status="found", reason=None)
     return moved

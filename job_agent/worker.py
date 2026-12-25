@@ -7,7 +7,10 @@ reply from the dashboard.
 """
 
 import fcntl
+import html
+import json
 import os
+import re
 import threading
 import time
 import traceback
@@ -15,13 +18,17 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config, stopping
-from .llm import NOT_SET_UP
+from .llm import NOT_SET_UP, UsageLimit
 from .tracker import Tracker
 
 DB_PATH = config.DATA_DIR / "applications.db"
 BROWSER_PROFILE = config.DATA_DIR / "browser-profile"
 LOCK_PATH = config.DATA_DIR / "worker.lock"
 ANSWER_TIMEOUT = 15 * 60
+# While preparing, a question is usually a CAPTCHA or sign-in on a site the browser agent fills,
+# and a long queue runs while you're away: a shorter wait, then the job waits as "needs you"
+# (prepare it again when you're there) and the queue moves on.
+PREPARE_ANSWER_TIMEOUT = 5 * 60
 
 
 class Busy(RuntimeError):
@@ -73,7 +80,7 @@ class Context:
         self.ask = None  # Set per task: how a step asks you something.
         if require_model and self.llm is None:
             raise SystemExit(NOT_SET_UP)
-        self.http = http()
+        self.http = http(polite=True)
         self.playwright = sync_playwright().start()
         self._owner, self._local = threading.current_thread(), threading.local()
         self._local.headless = Headless(self.playwright, settings.browser_channel)
@@ -130,7 +137,8 @@ def run_task(task: dict, ctx: Context, log) -> str:
     def ask(question: str) -> str:
         tracker.set_task(task["id"], status="waiting", question=question, answer=None)
         log(f"  waiting for you: {question}")
-        deadline = time.time() + ANSWER_TIMEOUT
+        wait = PREPARE_ANSWER_TIMEOUT if task["kind"] in ("prepare", "link") else ANSWER_TIMEOUT
+        deadline = time.time() + wait
         while time.time() < deadline:
             row = tracker.task(task["id"])
             if row["answer"] is not None:
@@ -138,7 +146,7 @@ def run_task(task: dict, ctx: Context, log) -> str:
                 return row["answer"]
             time.sleep(1)
         tracker.set_task(task["id"], status="running", question=None)
-        raise TimeoutError("No reply within 15 minutes.")
+        raise TimeoutError(f"No reply within {wait // 60} minutes.")
 
     ctx.ask = ask  # Agents inside a step (the explorer during prepare) ask through this task.
     handler = HANDLERS.get(task["kind"])
@@ -271,10 +279,41 @@ def step(module: str, name: str):
 
 
 # Every kind of task the dashboard and the assistant queue, and what runs it.
+def _salaries(task, ctx, log) -> str:
+    """Read the postings of New jobs on the coded sites (no model: their APIs, a second apart) for
+    what they pay. arg: how many, best ranked first (default 150)."""
+    from . import matching, salary, systems
+
+    limit = int(task["arg"] or 150)
+    jobs = [j for j in ctx.tracker.with_status("found") if j["ats"] in systems.SUPPORTED
+            and "salary" not in json.loads(j["details"] or "{}") and not json.loads(j["details"] or "{}").get("no_salary")]
+    jobs.sort(key=lambda j: -(matching.ranking_score(j)[0] or 0))
+    found = read = 0
+    for job in jobs[:limit]:
+        stopping.check()
+        system = systems.adapter(job["ats"])
+        try:
+            board, key = system.resolve(ctx.http, job)
+            posting = system.fetch(ctx.http, board, key) if board and key else None
+        except Exception as problem:  # noqa: BLE001 - one posting that won't load isn't the task's failure.
+            log(f"  {job['company']}: {str(problem)[:100]}")
+            continue
+        if not posting:
+            continue
+        read += 1
+        text = re.sub(r"<[^>]+>", " ", html.unescape(posting.get("html") or ""))
+        pay = salary.find(html.unescape(text), posting.get("data"))
+        ctx.tracker.merge_details(job["id"], **({"salary": pay} if pay else {"no_salary": True}))
+        found += bool(pay)
+        ctx.tracker.set_task(task["id"], result=f"Read {read} of {min(limit, len(jobs))} postings; {found} state pay.")
+        time.sleep(1)  # Workday answers 429 to a quick run of requests.
+    return f"Read {read} postings; {found} state what they pay."
+
+
 HANDLERS = {
     "discover": _discover, "refresh": _refresh, "sync_profile": _sync_profile,
     "merge_resumes": _merge_resumes, "import_resume": _import_resume, "redraft": _redraft,
-    "score_matches": _score_matches,
+    "score_matches": _score_matches, "salaries": _salaries,
     "prepare": _prepare,  # arg: a note on what to change, for a redo.
     "link": _link,
     "draft": lambda task, ctx, log: step("prepare", "draft_missing")(task["job_id"], ctx, log),
@@ -291,8 +330,17 @@ NEEDS_MODEL = ("sync_profile", "import_resume", "first_read", "link")
 # others, one at a time per lane. A prepare needn't wait for a long ranking, or for a
 # refresh (on the class platform reading every company board took over 15 minutes, most
 # of a session).
-LANES = (("score_matches",), ("refresh", "discover"), ("people",))
+LANES = (("score_matches",), ("refresh", "discover", "salaries"), ("people",))
 OWN_LANE = tuple(kind for kinds in LANES for kind in kinds)
+
+
+PAUSE_SECONDS = 20 * 60  # After a usage limit: how long until Claude is asked again.
+_paused_until = [0.0]
+
+
+def paused() -> bool:
+    """Waiting out your Claude plan's usage limit: no task is started meanwhile."""
+    return time.time() < _paused_until[0]
 
 
 def finish(task: dict, ctx: Context, log, work) -> None:  # work(task) -> the task's result
@@ -305,6 +353,19 @@ def finish(task: dict, ctx: Context, log, work) -> None:  # work(task) -> the ta
     except stopping.Stopped:
         log(f"Task {task['id']} stopped at your request")
         tracker.set_task(task["id"], status="stopped", result="Stopped by you.")
+    except UsageLimit as error:
+        # The plan's window resets in minutes to hours: the task goes back to the front of the queue
+        # (it keeps its place) and nothing starts until the pause ends, so a long run continues on its own.
+        _paused_until[0] = time.time() + PAUSE_SECONDS
+        again = time.strftime("%H:%M", time.localtime(_paused_until[0]))
+        log(f"Task {task['id']}: Claude usage limit ({str(error)[:160]}); waiting until {again}")
+        local = getattr(getattr(ctx, "llm", None), "local", None)
+        if local is not None:  # Nothing runs until Claude is back: free the memory the local model holds.
+            unloaded = local.unload()
+            if unloaded:
+                log(f"  unloaded {', '.join(unloaded)} from Ollama until Claude is back")
+        tracker.set_task(task["id"], status="queued",
+                         result=f"Waiting: your Claude plan's usage limit was reached. Trying again at {again}.")
     except (Exception, SystemExit) as error:  # noqa: BLE001 - reported on the task, like any other.
         log(traceback.format_exc())
         tracker.set_task(task["id"], status="failed", result=f"{type(error).__name__}: {error}"[:2000])
@@ -320,7 +381,7 @@ def lane(ctx: Context, log, stop: threading.Event, kinds: tuple[str, ...] = LANE
 
     try:
         while not stop.is_set():
-            task = ctx.tracker.claim_task(kinds=kinds)
+            task = None if paused() else ctx.tracker.claim_task(kinds=kinds)
             if task is None:
                 stop.wait(1)
                 continue
@@ -329,6 +390,33 @@ def lane(ctx: Context, log, stop: threading.Event, kinds: tuple[str, ...] = LANE
     finally:
         if hasattr(ctx, "close_thread"):  # Tests run lanes with a stand-in context.
             ctx.close_thread()
+
+
+def prepare_lanes() -> int:
+    """Extra prepares run side by side (JOB_AGENT_PREPARE_LANES, default 3; 0 for one at a time).
+    Only jobs on a coded system: they read pages in the lane's own headless browser. Jobs the
+    browser agent fills use the one visible window, so they stay on the main loop."""
+    try:
+        return max(0, min(8, int(os.environ.get("JOB_AGENT_PREPARE_LANES", "3"))))
+    except ValueError:
+        return 3
+
+
+def fast_lane(ctx: Context, log, stop: threading.Event) -> None:
+    from . import systems
+
+    try:
+        while not stop.is_set():
+            task = None if paused() else ctx.tracker.claim_task(kinds=("prepare",), ats=tuple(systems.SUPPORTED))
+            if task is None:
+                stop.wait(2)
+                continue
+            log(f"Task {task['id']}: prepare job {task['job_id']} (alongside other prepares)")
+            # The handler directly, not run_task: ctx.ask stays with the main loop's task (only the
+            # browser agent asks while preparing, and it runs there).
+            finish(task, ctx, log, lambda claimed: HANDLERS["prepare"](claimed, ctx, log))
+    finally:
+        ctx.close_thread()
 
 
 def serve(settings, log=print, idle_exit: float | None = None) -> None:
@@ -340,6 +428,9 @@ def serve(settings, log=print, idle_exit: float | None = None) -> None:
         ctx = Context(settings, tracker)
         stop = threading.Event()
         sides = [threading.Thread(target=lane, args=(ctx, log, stop, kinds), daemon=True) for kinds in LANES]
+        sides += [threading.Thread(target=fast_lane, args=(ctx, log, stop), daemon=True) for _ in range(prepare_lanes())]
+        # People searches follow every prepare: a second lane keeps them from piling up behind.
+        sides += [threading.Thread(target=lane, args=(ctx, log, stop, ("people",)), daemon=True)]
         for side in sides:
             side.start()
         idle_since = time.time()
@@ -349,7 +440,7 @@ def serve(settings, log=print, idle_exit: float | None = None) -> None:
                 if os.getppid() != parent:  # The dashboard that started this worker is gone.
                     log("The dashboard stopped; the worker stops too.")
                     return
-                task = tracker.claim_task(exclude=OWN_LANE)
+                task = None if paused() else tracker.claim_task(exclude=OWN_LANE)
                 if task is None:
                     busy = any(t["kind"] in OWN_LANE and t["status"] in ("queued", "running")
                                for t in tracker.tasks(10))

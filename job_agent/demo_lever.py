@@ -99,6 +99,7 @@ document.getElementById('btn-submit').addEventListener('click', () => {
     return (f"<!doctype html><title>{TITLE}</title>{STYLE}<h2>{TITLE}</h2>"
             f'<form id="application-form" method="post" enctype="multipart/form-data" '
             f'action="/lever/{BOARD}/{JOB}/apply"><ul>{"".join(fields)}</ul>'
+            f'<button type="submit" class="hidden" id="hcaptchaSubmitBtn" style="display:none"></button>'
             f'<button type="button" id="btn-submit">Submit application</button></form>'
             f"<script>{script}</script>")
 

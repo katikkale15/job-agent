@@ -109,7 +109,12 @@ uv run job-agent dashboard        # http://127.0.0.1:8770
    exclusions) and the fit threshold. Saved to `profile/search.yaml`.
 1. **Refresh** pulls Simplify's internship and new-grad lists for the fields
    you tick on Search (Software, Data & AI, Hardware, Quant, Product; all by
-   default) and the Greenhouse, Lever and Ashby boards of companies seen
+   default), then the community lists: vanshb03's Summer 2027 internships and
+   2027 new-grad roles (their short links are followed once and kept, so each
+   job's real application site is known) and the roles @zero2sudo shares on
+   Instagram, from the daily `officialjackliu/zero2sudo-jobs` list (the last
+   45 days). A posting already on Simplify's list counts once. Then the
+   Greenhouse, Lever and Ashby boards of companies seen
    there. Boards list every role at every level, so their jobs are matched to
    your fields by title; "Other roles" keeps the rest (sales, operations,
    finance...). Senior, staff and manager roles are filtered out unless you
@@ -351,6 +356,35 @@ emailed code).
 | `RESEARCH` | `auto` | Research the company for letters and "why us" answers, or `off`. |
 | `DAILY_OUTREACH_LIMIT` | `10` | Emails to people at companies per day (first emails and follow-ups). |
 | `BRAVE_API_KEY` | (empty) | A search API for research and finding people. Without it, Claude's own web search is used. |
+| `LOCAL_MODEL` | (empty) | An Ollama model on this Mac (e.g. `qwen3.5:9b`) for the small steps in `LOCAL_TASKS`, so Claude usage goes to the steps that need it. If Ollama isn't running, those steps use Claude. |
+| `LOCAL_MODEL_URL` | `http://127.0.0.1:11434` | Where Ollama listens. |
+| `LOCAL_TASKS` | `posting_facts,prescreen,ats_keywords` | The steps the local model does. Ranking titles and the first read were tried locally and stay on Claude (too slow; the first read now drives fixes). |
+| `PRESCREEN` | `off` | `on`: before Claude's fit check, the local model looks for a stated dealbreaker (PhD only, undergrads only, no CPT/OPT, wrong term, not an internship) and must quote it; code checks the quote is in the posting. Only then is the job set aside, saying so; Prepare anyway runs the full check. Plain "no sponsorship" doesn't count. |
+| `AUTO_FIX` | `on` | Rewrite the resume and letter lines the hiring manager's first read flags, once, then read again; the new version is kept only if the read is no worse and the ATS match didn't drop. Answers are never changed for you. |
+| `JOB_LISTS` | (empty) | Which community lists refresh reads besides Simplify's, comma-separated: `vansh-intern`, `vansh-newgrad`, `zero2sudo`. Empty reads all three. |
+
+### ATS keyword match
+
+There's no single "ATS score": Greenhouse, Lever, Ashby and Workday don't grade
+resumes. Recruiters search and filter applicants by keywords, and the system
+parses your PDF into fields. So the fit check also picks the 10 to 25 terms a
+recruiter would search this posting for (required or preferred, with common
+alternative spellings; no extra model call), and code scores two resumes on
+them: your master resume ("before") and the text pulled out of the tailored PDF,
+the way a parser reads it ("after"). Required keywords count three times.
+
+The job's Application tab shows the score before and after, the keywords
+matched, the ones tailoring cut (in your master, not on this page), and the
+ones missing from both. Add a missing one to your master resume only if it's
+true: tailoring is told the keywords, but only to keep and spell the posting's
+way what your resume already shows. Parsing checks flag a PDF whose text won't
+come out, an email or phone number that doesn't read back, and section headings
+a parser may not recognize. The score is redone when you edit and typeset again.
+
+For any posting, including ones the app doesn't track (LinkedIn, a PDF someone
+sent you): save its text to a file and run
+`uv run job-agent ats posting.txt --resume my-resume.pdf`. It scores your master
+resume, and the PDF if you give one (one Sonnet call for the keywords).
 
 ### Design principles
 
@@ -380,7 +414,8 @@ emailed code).
 | File | What it does |
 | --- | --- |
 | `job_agent/cli.py` | Commands |
-| `job_agent/sources.py` | Master list: Simplify JSON, Greenhouse boards, refresh |
+| `job_agent/sources.py` | Master list: Simplify JSON, vanshb03 and zero2sudo lists, company boards, refresh |
+| `job_agent/ats_score.py` | ATS keyword match: master vs tailored PDF, parsing checks |
 | `job_agent/filters.py` | Hard filters (location, term, degree, seniority, sponsorship text) |
 | `job_agent/companies.py` | Company IDs and aliases (`companies.csv`), caps (`company-rules.yaml`) |
 | `job_agent/prepare.py` | Prepare: fit score, tailored resume, drafted answers → packet |
@@ -398,7 +433,8 @@ emailed code).
 | `job_agent/history.py` | Application record: import a job sheet, export, outcome stats |
 | `job_agent/resumes.py` | Resume PDFs → Markdown, with truth checks |
 | `job_agent/merge.py` | Several resume versions → one master (code for structure, the model only groups repeats) |
-| `job_agent/llm.py` | Claude clients (Claude Code headless, Anthropic API): JSON replies, agent turns, spending cap |
+| `job_agent/llm.py` | Claude clients (Claude Code headless, Anthropic API), the local Ollama client and which steps use it: JSON replies, agent turns, spending cap |
+| `job_agent/salary.py` | Pay ranges read from postings (pay-transparency lines, Lever's salary range, the zero2sudo list) |
 | `job_agent/matching.py` | Ranks jobs against the description on the Search page |
 | `job_agent/latex.py` | Resumes in your LaTeX template, fitted to one or two pages |
 | `job_agent/ats.py` | Which application system a URL belongs to, and its job ID |
@@ -440,3 +476,27 @@ the hidden-trap checks.
 ### Roadmap
 
 See [PLAN.md](../PLAN.md).
+
+
+## Where each application stands
+
+**Today → Latest results** and the **Status** page say in one sentence what happened to every
+application: *Ready for your review: tailored resume and cover letter made, application filled in
+for Greenhouse (30 answers). Not submitted.*, or *Stopped: CAPTCHA to solve*, or *Submitted on
+Lever on Dec 24 · confirmation screenshot*. The same sentence heads each job page. Status groups
+what's waiting on you by why (questions, CAPTCHA, sign-in, verification code) and what didn't go
+ahead by reason, with Retry where trying again can help.
+
+**The three steps.** 1. Answer the questions. 2. Review and approve (or **Request changes**: say
+what to change and Claude redoes the resume, letter and answers with your note). 3. **Final check**:
+the exact resume and letter PDFs and every answer that will be sent, then **Submit this
+application**. Nothing is submitted without that last press.
+
+**Salaries** show next to each job when the posting states a range. **Look up salaries** on Today
+reads them for your 150 best-ranked new jobs without using Claude.
+
+**Self-ID questions** are answered from `eeo` in your profile in each form's own words ("Male"
+becomes "Man", "I am not a protected veteran" becomes "No, I am not a veteran"). When a form splits
+your answer into choices your profile doesn't decide ("Asian" with East, South and Southeast Asian
+listed), the question is left for you. Write the specific one in the profile (e.g.
+`race_ethnicity: South Asian`) to have it filled.

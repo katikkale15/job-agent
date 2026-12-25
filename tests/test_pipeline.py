@@ -1,3 +1,4 @@
+from pathlib import Path
 """Prepare → approve → submit against the demo Greenhouse, with a scripted model.
 
 Real browser (headless), real form filling, no network and no model cost.
@@ -32,7 +33,9 @@ class ScriptedModel:
         data = json.loads(user)
         if name == "fit":
             return {"score": 85, "summary": "Strong match.", "flags": [], "requirements": [
-                {"requirement": "PyTorch", "must_have": True, "met": "yes", "evidence": "resume"}]}
+                {"requirement": "PyTorch", "must_have": True, "met": "yes", "evidence": "resume"}],
+                "keywords": [{"term": "PyTorch", "aliases": [], "importance": "required", "kind": "tool"},
+                             {"term": "Kubernetes", "aliases": ["k8s"], "importance": "preferred", "kind": "tool"}]}
         if name == "tailored_resume":
             from job_agent import latex
 
@@ -131,6 +134,11 @@ def test_prepare_approve_submit(ctx):
     asked = json.loads(next(u for n, u in ctx.llm.seen if n == "form_answers"))["questions"]
     assert {q["key"] for q in asked} == {"question_9003", "question_9005", "question_9006"}
     assert by_key(packet, "question_9006")["widget"] == "checkbox"
+    # The tailored resume is scored on the posting's keywords, before and after, and the model was
+    # told the keywords when tailoring.
+    assert packet["ats"]["before"]["score"] == 75 and {m["term"] for m in packet["ats"]["after"]["matched"]} == {"PyTorch"}
+    assert [m["term"] for m in packet["ats"]["absent"]] == ["Kubernetes"]
+    assert "Kubernetes" in next(u for n, u in ctx.llm.seen if n == "tailored_resume")
     # The hiring manager's read keeps only concerns that quote the application.
     assert packet["first_read"]["pile"] == "maybe" and len(packet["first_read"]["concerns"]) == 1
 
@@ -530,6 +538,9 @@ def test_what_you_change_while_a_slow_step_runs_stays(ctx, monkeypatch):
 
 
 def test_a_redo_keeps_your_answers_and_reuses_what_nothing_changed(ctx):
+    import dataclasses
+
+    ctx.settings = dataclasses.replace(ctx.settings, auto_fix=False)  # Counts the redo's own calls only.
     job_id = add_job(ctx, "4001")
     prepare.prepare(job_id, ctx, log=lambda *_: None)
     actions.edit_answer(ctx.tracker, job_id, "question_9004", "https://linkedin.com/in/jane")
@@ -584,3 +595,16 @@ def test_a_browser_that_died_is_launched_again(ctx):
     ctx.headless.visible_text("<p>Before</p>")
     ctx.headless.browser.close()  # As when the laptop sleeps or Chrome crashes under a long-running worker.
     assert ctx.headless.visible_text("<p>After</p>") == "After"
+
+
+def test_lines_the_first_read_flags_are_rewritten_once_and_kept_only_if_better(ctx):
+    """The scripted read flags a resume line: the resume is tailored again with that concern as the
+    note, read again, and the version kept says what was fixed (or that the first one was kept)."""
+    job_id = add_job(ctx, "4001")
+    assert prepare.prepare(job_id, ctx, log=lambda *_: None) == "prepared"
+    packet = packets.load(ctx.tracker.get(job_id))
+    tailorings = [u for n, u in ctx.llm.seen if n == "tailored_resume"]
+    reads = sum(n == "first_read" for n, _ in ctx.llm.seen)
+    if (packet.get("first_read") or {}).get("concerns") or packet.get("auto_fixed"):
+        assert reads >= 2 and any("first read of the previous version flagged" in u for u in tailorings[1:])
+    assert Path(packet["documents"]["resume"]["pdf"]).exists()

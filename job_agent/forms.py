@@ -230,10 +230,10 @@ def wait_for_result(page, ask, *, before: str, done_url: tuple[str, ...] = (), e
             deadline = time.time() + timeout
             continue
         if challenge_visible(page):
-            ask("A human-verification check appeared in the Chrome window. Complete it "
-                "there, then reply here with 'done'.")
-            deadline = time.time() + timeout
-            continue
+            # Never solved or waited on: you apply yourself, with everything on the Apply yourself page.
+            return {"status": "needs_you", "captcha": True,
+                    "detail": "The site showed a CAPTCHA at submit, so Job Agent stopped. Apply yourself: "
+                              "the Apply yourself page has the resume, letter and every answer to copy."}
         if errors:
             messages = [m.strip() for m in page.locator(errors).all_inner_texts() if m.strip()]
             if messages:

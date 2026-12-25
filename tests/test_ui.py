@@ -72,22 +72,19 @@ def test_whole_flow_in_the_dashboard(env, tmp_path, monkeypatch):  # noqa: F811
                 time.sleep(0.5)
                 page.reload()
             page.locator("main").get_by_role("link", name="Machine Learning Intern").click()
-            # The decision at a glance, then tabs: the fit check is under its own.
-            expect(page.locator(".decide")).to_contain_text("Ready to approve")
-            page.get_by_role("link", name="Fit and research").click()
-            expect(page.locator("h2").filter(has_text="Fit 85")).to_be_visible()
+            # One page, one decision: the documents, every answer, then Submit.
+            expect(page.locator(".decide")).to_contain_text("Submit application")
+            expect(page.locator(".card.doc iframe").first).to_be_attached()
+            expect(page.locator(".chip").filter(has_text="Fit 85")).to_be_visible()
 
-            # Edit an answer, then approve from the job page.
-            page.locator("a.tab", has_text="Application").click()
+            # Edit an answer on the review page, then submit from it.
+            page.locator("summary", has_text="answers that will be sent").click()
             row = page.locator("tr").filter(has_text="Why do you want to work at Contoso AI?")
             row.locator("textarea").fill("I want to build evaluation tools for document models.")
             page.get_by_role("button", name="Save changes").click()
             # One form for every answer; only the one you changed is saved.
             expect(page.locator(".flash")).to_contain_text("Saved 1 change(s).")
-            page.get_by_role("button", name="Approve").click()
-            expect(page.locator(".pill").first).to_have_text("Approved")
-
-            page.get_by_role("button", name="Submit now").click()
+            page.get_by_role("button", name="Submit application").click()
             # The demo Greenhouse emails a security code; the dashboard asks for it.
             for _ in range(80):
                 page.goto(base + "/")
@@ -104,7 +101,7 @@ def test_whole_flow_in_the_dashboard(env, tmp_path, monkeypatch):  # noqa: F811
                 time.sleep(0.5)
             page.goto(f"{base}/job/{job_id}")
             expect(page.locator(".pill").first).to_have_text("Applied")
-            expect(page.get_by_role("link", name="screenshot")).to_be_visible()
+            expect(page.get_by_role("link", name="screenshot", exact=True)).to_be_visible()
             browser.close()
         sent = demo_greenhouse.SUBMISSIONS[-1]
         assert sent["question_9003"] == "I want to build evaluation tools for document models."

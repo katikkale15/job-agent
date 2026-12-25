@@ -27,6 +27,11 @@ header nav{display:flex;gap:2px;flex-wrap:wrap}
 header nav a{color:var(--muted);padding:6px 11px;border-radius:9px;font-weight:500}
 header nav a:hover{background:var(--soft);color:var(--text);text-decoration:none}
 header nav a.on{background:var(--accent-soft);color:var(--accent)}
+header nav{align-items:center;flex:1}header nav a{display:inline-flex;align-items:center;gap:6px}
+header nav .navsep{flex:1;min-width:12px}header nav .setup{display:flex;gap:0}
+header nav .setup a{font-size:13px;padding:6px 8px;opacity:.9}
+.badge{min-width:18px;height:18px;padding:0 5px;border-radius:99px;display:inline-grid;place-items:center;
+font-size:11px;font-weight:700;background:var(--accent);color:#fff;line-height:1}.badge.bad{background:var(--bad);color:#fff}
 .chip{margin-left:auto;display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;
 border:1px solid var(--line);background:var(--card);color:var(--text);font-size:12.5px;font-weight:500}
 .chip:hover{text-decoration:none;border-color:var(--accent)}
@@ -48,7 +53,9 @@ font-size:12px;font-weight:600;white-space:nowrap}
 .pill.prepared{background:var(--accent-soft);color:var(--accent)}
 .pill.approved,.pill.submitted,.pill.done{background:var(--good-soft);color:var(--good)}
 .pill.needs_you,.pill.waiting{background:var(--warn-soft);color:var(--warn)}
-.pill.failed,.pill.rejected{background:var(--bad-soft);color:var(--bad)}
+.pill.ok{background:var(--good-soft);color:var(--good)}
+.pill.warn{background:var(--warn-soft);color:var(--warn)}
+.pill.failed,.pill.rejected,.pill.bad{background:var(--bad-soft);color:var(--bad)}
 .pill.stopping,.pill.stopped{background:var(--soft);color:var(--muted)}
 .submitted,.approved,.good{color:var(--good)}.failed,.needs_you,.rejected{color:var(--bad)}.prepared{color:var(--accent)}
 .muted{color:var(--muted)}.warn{color:var(--warn)}.bad{color:var(--bad)}
@@ -207,3 +214,75 @@ button.quiet:hover{color:var(--text);border-color:var(--line)}
 h3.group{font-size:15px;margin:18px 0 2px}h3.group:first-of-type{margin-top:4px}
 details.group{margin:14px 0 0;padding:10px 0 0;border-top:1px solid var(--line)}details.group summary{cursor:pointer}
 details.group>p{margin:6px 0}
+
+/* Approval queue and shared page pieces */
+.pagehead{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:6px}.pagehead h1{margin-bottom:0}
+.pagehead p{margin:0}
+.tabs.filters{display:flex;gap:6px;margin:10px 0 14px;flex-wrap:wrap}
+.tabs.filters .tab{padding:6px 12px;border-radius:99px;border:1px solid var(--line);background:var(--card);color:var(--text);font-weight:500}
+.tabs.filters .tab.on{background:var(--text);border-color:var(--text);color:var(--card)}
+.tabs.filters .tab.on .muted{color:inherit;opacity:.7}.tabs.filters .tab:hover{text-decoration:none}
+.card.flush{padding:4px 0}.card.flush table{margin:0}.card.flush th:first-child,.card.flush td:first-child{padding-left:18px;width:34px}
+table.queue td{vertical-align:middle}table.queue tr:hover td{background:var(--soft)}
+.tag{display:inline-block;margin-left:4px;padding:0 7px;border-radius:6px;font-size:11px;background:var(--soft);color:var(--muted)}
+.tag.auto{background:var(--good-soft);color:var(--good)}
+.actionbar{position:sticky;bottom:0;z-index:4;display:flex;gap:12px;align-items:center;margin-top:12px;padding:12px 16px;
+background:color-mix(in srgb,var(--card) 92%,transparent);backdrop-filter:blur(8px);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+.card.run{border-left:4px solid var(--accent)}
+.progress{height:8px;border-radius:99px;background:var(--soft);overflow:hidden;margin-top:12px}
+.progress span{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--accent-2));border-radius:99px}
+.card.tasks td:nth-child(2){min-width:260px}.card.tasks td:nth-child(3){white-space:nowrap}
+#tray li a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px;display:inline-block;vertical-align:bottom}
+.acts{display:flex;gap:4px;align-items:center;flex-wrap:nowrap}.acts form{margin:0}.acts button{white-space:nowrap}
+.tabs.filters{align-items:center}.tabs.filters .spacer{flex:1}.tabs.filters form{margin:0}
+.card.answer-once{border-left:4px solid var(--warn, #d97706)}
+.card.answer-once table.compact td,.card.answer-once table.compact th{padding:6px 10px 6px 0}
+.dates{display:flex;gap:6px}.dates select{width:140px}.dates input{width:80px}
+ul.plain{margin:0;padding-left:18px}ul.plain li{margin:4px 0}
+.atsdrop b{color:var(--bad)}
+.card.run.held{border-left-color:var(--muted)}
+.card.tasks td:last-child{overflow-wrap:anywhere;word-break:break-word}
+/* Where an application is, and what to do next */
+.steps{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 12px}
+.steps .step{padding:5px 12px;border-radius:99px;background:var(--soft);color:var(--muted);font-size:13px}
+.steps .step b{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--line);color:var(--text);font-size:11px;margin-right:4px}
+.steps .step.now{background:var(--text);color:var(--card)}.steps .step.now b{background:var(--card);color:var(--text)}
+.steps .step.done{color:var(--good)}.steps .step.done b{background:var(--good-soft);color:var(--good)}
+.card.nextstep{border-left:4px solid var(--accent)}.card.nextstep h2{margin-top:0}
+details.changes{margin-top:12px}details.changes summary{cursor:pointer;font-weight:600;color:var(--accent)}
+details.changes textarea{margin-top:8px;width:100%}
+.docs{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px}
+.card.doc iframe{width:100%;height:760px;border:1px solid var(--line);border-radius:8px;margin-top:10px;background:#fff}
+.actionbar.final{flex-wrap:wrap}
+a.button.small{padding:4px 10px;font-size:12px}
+/* Status */
+.flow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0 16px;color:var(--muted)}
+.flow span{background:var(--card);border:1px solid var(--line);border-radius:99px;padding:6px 14px;color:var(--text)}
+.lanes{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px;margin-bottom:14px}
+.card.lane{margin:0}.card.lane h2{margin:0;font-size:15px}.card.lane .more{margin-top:8px;font-size:13px}
+.card.lane.todo{border-top:3px solid var(--warn,#d97706)}.card.lane.ok{border-top:3px solid var(--good)}
+.card.lane.stopped{border-top:3px solid var(--muted)}
+.count{display:inline-block;min-width:22px;padding:1px 8px;border-radius:99px;background:var(--soft);font-size:12px;text-align:center;font-weight:600}
+details.group{border-top:1px solid var(--line);padding:8px 0}details.group summary{cursor:pointer}
+details.group ul{margin-top:6px}details.group form{margin:6px 0}
+.tag.pay{background:#ecfdf3;color:#067647;font-weight:600;margin-left:0}
+/* What happened, in a sentence */
+.outcome{margin:0 0 14px;padding:10px 14px;border-radius:10px;background:var(--soft);border-left:4px solid var(--muted)}
+.outcome.ok{background:var(--good-soft);border-left-color:var(--good)}
+.outcome.todo{background:#fff7ed;border-left-color:#d97706}.outcome.bad{background:#fef2f2;border-left-color:var(--bad)}
+li.res{padding:6px 0;border-bottom:1px solid var(--line);list-style:none}li.res:last-child{border-bottom:0}
+ul.plain li.res{margin:0}.card.results ul.plain,.lane ul.plain{padding-left:0}
+li.res .said{font-size:13px;color:var(--muted);margin-top:2px}
+li.res.ok .said{color:var(--good)}li.res.todo .said{color:#b45309}li.res.bad .said{color:var(--bad)}
+details.card.tasks summary{cursor:pointer}
+/* Apply yourself */
+button.copy{padding:4px 10px;font-size:12px}button.copy.done{background:var(--good);color:#fff;border-color:var(--good)}
+table.copytable td.val{font-family:inherit;white-space:pre-wrap;word-break:break-word}table.copytable td:last-child{width:70px;text-align:right}
+/* Review page */
+.chip{display:inline-block;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:13px}
+a.chip{color:var(--accent)}
+.card.needs{border-left:4px solid #d97706}
+.person{padding:12px 0;border-top:1px solid var(--line)}.person:first-of-type{border-top:0}
+.person .msg{margin-top:10px;padding:10px 12px;background:var(--soft);border-radius:8px}.person .msg p{margin:6px 0 0}
+.actionbar.decide{flex-wrap:wrap;gap:10px;align-items:center}.actionbar.decide details.changes{flex:1 1 260px}
+button[disabled]{opacity:.45;cursor:not-allowed}

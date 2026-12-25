@@ -109,12 +109,19 @@ def realign(doc: dict, master: str) -> tuple[dict, list[str]]:
             source = home([sec["text"]])
             # Each sentence must be one of the master's, trimmed: ", focusing on … AI detection" was added.
             sentences = lambda t: [x for x in re.split(r"(?<=[.;!?])\s+", t) if len(words(x)) >= 4]  # noqa: E731
-            theirs = [words(x) for line in master.splitlines() for x in sentences(line)]
-            added = [x for x in sentences(sec["text"])
-                     if max((len(words(x) & m) / len(words(x)) for m in theirs), default=0) < 0.8]
-            if added:  # Says what the master doesn't: the master's own summary instead.
+            # A summary rewritten for the job draws on the whole resume, not one master sentence:
+            # each sentence's words must come from the master (numbers are checked on their own).
+            # A sentence that adds what the master doesn't (", focusing on … AI detection") is
+            # dropped; the master's own summary comes back only if nothing is left.
+            everything = words(master)
+            added = [x for x in sentences(sec["text"]) if len(words(x) & everything) / len(words(x)) < 0.85]
+            if added:
+                kept = " ".join(x for x in re.split(r"(?<=[.;!?])\s+", sec["text"]) if x not in added).strip()
                 mine = source or next((r for r in ref if r["kind"] == "paragraph"), None)
-                if mine:
+                if len(words(kept)) >= 8 or not mine:
+                    fixes.append(f"The summary said what your master doesn't (“{added[0][:80]}”); that sentence was cut.")
+                    sec = {**sec, "text": kept}
+                else:
                     fixes.append(f"The summary said what your master doesn't (“{added[0][:80]}”); your master's is used.")
                     sec = {**sec, "text": mine["text"]}
         texts = ([sec.get("text") or ""] if sec.get("kind") == "paragraph" else []) + sec.get("items", []) + \
@@ -203,7 +210,7 @@ def save(printer, job_dir: Path, stem: str, body_markdown: str, title: str) -> d
 
 
 def save_resume(printer, folder: Path, stem: str, doc: dict, contact: dict, pages: int,
-                title: str) -> dict:
+                title: str, keywords: list | None = None) -> dict:
     """A structured resume typeset in your LaTeX style (or, without LaTeX, as HTML).
     Returns the files, page count and, under "doc", the resume as printed."""
     from . import latex
@@ -214,7 +221,7 @@ def save_resume(printer, folder: Path, stem: str, doc: dict, contact: dict, page
     md_path.write_text(markdown, encoding="utf-8")
     if not latex.available():
         return {**save(printer, folder, stem, markdown, title), "style": "plain (no LaTeX)", "doc": doc}
-    doc, count, removed = latex.fit(doc, contact, pages, pdf_path)
+    doc, count, removed = latex.fit(doc, contact, pages, pdf_path, keywords=keywords)
     markdown = f"# {contact.get('name', '')}\n{contact_line(contact)}\n\n" + latex.plain(doc)
     md_path.write_text(markdown, encoding="utf-8")
     (folder / f"{stem}.tex").write_text(latex.resume_tex(doc, contact, pages), encoding="utf-8")

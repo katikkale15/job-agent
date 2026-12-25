@@ -134,7 +134,7 @@ def test_ranked_jobs_open_before_a_resume_and_errors_show(tmp_path, monkeypatch)
 
 def test_a_prepared_job_can_be_marked_applied(tmp_path, monkeypatch):
     """Applied to a prepared job outside the app: one click records it (and it leaves the queue)."""
-    from job_agent import packets
+    from job_agent import ats_score, packets
 
     monkeypatch.setattr(dashboard, "DB_PATH", tmp_path / "t.db")
     tracker = Tracker(tmp_path / "t.db")
@@ -143,7 +143,10 @@ def test_a_prepared_job_can_be_marked_applied(tmp_path, monkeypatch):
     folder = packets.directory(job)
     packets.save({"job": {"company_id": "acme"}, "fit": {"score": 80, "summary": "", "requirements": [], "flags": []},
                   "answers": [], "documents": {}, "checks": {},
-                  "tailoring": {"matched": [], "emphasized": [], "gaps": []}}, folder)
+                  "tailoring": {"matched": [], "emphasized": [], "gaps": []},
+                  "ats": ats_score.compare([{"term": "Python", "aliases": [], "importance": "required", "kind": "tool"},
+                                            {"term": "Spark", "aliases": [], "importance": "preferred", "kind": "tool"}],
+                                           "Python and Spark", "Python", None, [], {})}, folder)
     tracker.move(job["id"], "found", "preparing")
     tracker.move(job["id"], "preparing", "prepared", packet_dir=str(folder))
     app = dashboard.Dashboard(config.Settings.from_env(require_model=False), 0)
@@ -152,8 +155,9 @@ def test_a_prepared_job_can_be_marked_applied(tmp_path, monkeypatch):
     server.RequestHandlerClass = dashboard.handler_for(app)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        page = request(app.port, "GET", f"/job/{job['id']}")[1]
+        page = request(app.port, "GET", f"/job/{job['id']}?details=1")[1]  # The full page; /job/N is the review.
         assert 'action="/mark-applied"' in page
+        assert "ATS keyword match: 100 → 75" in page and "Cut by tailoring" in page  # Spark was cut.
         token = re.search(r'name=token value="([^"]+)"', page).group(1)
         request(app.port, "POST", "/mark-applied", f"token={token}&job_id={job['id']}",
                 {"Origin": f"http://127.0.0.1:{app.port}"})

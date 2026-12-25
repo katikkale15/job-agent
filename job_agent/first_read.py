@@ -17,6 +17,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from . import answers, latex, packets, trace
+from .llm import UsageLimit
 from .prompts import FIRST_READ_PROMPT
 
 SCHEMA = {
@@ -99,6 +100,8 @@ def add(ctx, packet: dict, log=print) -> None:
             log("  reading it as the hiring manager")
             packet["first_read"] = read(ctx, packet)
             step.summary = summary(packet["first_read"])
+    except UsageLimit:
+        raise
     except Exception as error:  # noqa: BLE001 - advice on top of the packet; it stands without it.
         packet["first_read"] = {"error": f"{type(error).__name__}: {error}"[:300]}
 

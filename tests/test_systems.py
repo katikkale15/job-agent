@@ -78,6 +78,7 @@ def test_ashby(ctx):
     sent = demo_ashby.SUBMISSIONS[-1]
     assert sent["_systemfield_name"] == "Jane Doe" and sent["location"] == "New York, NY, USA"
     assert "q-sponsor" not in sent                          # "No" pressed: the checkbox stays off
+    assert sent["q-phone"] and "communicationConsent" not in sent  # The number, not a consent radio
     assert sent[f"{demo_ashby.FORM_ID}_q-source"] == "Company careers page"
     assert sent["school"] == "New York University" and sent["degree"] == "B.S. Computer Science"
     assert (sent["end_month"], sent["end_year"]) == ("May", "2027") and sent["still_student"] == "on"

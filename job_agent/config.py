@@ -29,6 +29,11 @@ def load_env_file(path: Path = ROOT / ".env") -> None:
 BACKENDS = ("auto", "claude-code", "anthropic", "off")
 
 
+# What a local model does well enough: short, checkable judgments on text it's given. Never what an
+# employer reads (resume, letter, answers, outreach), and never web searches (it has none).
+DEFAULT_LOCAL_TASKS = "posting_facts,prescreen,ats_keywords"
+
+
 @dataclass(frozen=True)
 class Settings:
     backend: str                     # auto | claude-code | anthropic | off (see llm.client)
@@ -42,6 +47,11 @@ class Settings:
     cover_letter: str = "always"     # always (whenever the form has a letter field) | required | never
     research: str = "auto"           # auto (for letters and "why us" answers) | off
     tier_models: dict = field(default_factory=dict)  # light / standard / best -> a model to use instead
+    local_model: str = ""            # An Ollama model (e.g. qwen3.5:9b) for the steps in local_tasks; empty: none
+    local_url: str = "http://127.0.0.1:11434"
+    local_tasks: tuple = ()          # Tasks (llm.TASKS names) the local model answers; Claude if it can't
+    prescreen: bool = False          # The local model checks postings for stated dealbreakers before Claude
+    auto_fix: bool = True            # Rewrite resume/letter lines the hiring manager's read flags (once)
 
     @classmethod
     def from_env(cls, require_model: bool = True) -> "Settings":
@@ -62,6 +72,11 @@ class Settings:
             research=os.environ.get("RESEARCH", "auto").strip().lower(),
             tier_models={tier: os.environ.get(f"CLAUDE_MODEL_{tier.upper()}", "").strip()
                          for tier in ("light", "standard", "best")},
+            local_model=os.environ.get("LOCAL_MODEL", "").strip(),
+            local_url=os.environ.get("LOCAL_MODEL_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
+            local_tasks=tuple(t.strip() for t in os.environ.get("LOCAL_TASKS", DEFAULT_LOCAL_TASKS).split(",") if t.strip()),
+            prescreen=os.environ.get("PRESCREEN", "off").strip().lower() in ("on", "1", "true", "yes"),
+            auto_fix=os.environ.get("AUTO_FIX", "on").strip().lower() not in ("off", "0", "false", "no"),
         )
 
 
@@ -100,7 +115,7 @@ def load_profile() -> dict:
 
 SEARCH_KEYS = ("description", "roles", "fields", "job_types", "include_senior", "locations", "terms",
                "max_posting_age_days", "exclude_companies", "exclude_title_words", "fit_threshold", "resume_pages",
-               "people_kinds", "people_per_job", "cover_letter")
+               "people_kinds", "people_per_job", "people_when", "cover_letter")
 
 
 def load_search() -> dict:

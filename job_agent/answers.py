@@ -70,11 +70,20 @@ def yes_no(flag) -> str | None:
     return None if flag is None else ("Yes" if flag else "No")
 
 
+# A term in place of a month ("Fall 2026"): when it usually starts, for a start date.
+TERM_MONTH = {"fall": "September", "autumn": "September", "spring": "January", "winter": "January", "summer": "June"}
+
+
 def month_year(text) -> tuple[str | None, str | None]:
-    match = re.search(r"([A-Za-z]+)\.?\s+(\d{4})", str(text or ""))
+    """("September", "2026") from "Sep 2026", "September 2026" or "Fall 2026"; a bare year
+    ("2021") keeps its year, with no month: the year is still an answer."""
+    text = str(text or "")
+    match = re.search(r"([A-Za-z]+)\.?\s+(\d{4})", text)
     if not match:
-        return None, None
-    month = next((m for m in MONTHS if m.lower().startswith(match.group(1).lower()[:3])), None)
+        year = re.search(r"\b(19|20)\d{2}\b", text)
+        return None, year.group(0) if year else None
+    word = match.group(1).lower()
+    month = TERM_MONTH.get(word) or next((m for m in MONTHS if m.lower().startswith(word[:3])), None)
     return month, match.group(2)
 
 
@@ -165,6 +174,44 @@ def unlisted_note(field: dict) -> str:
             "no Other: pick the closest yourself.")
 
 
+AMBIGUOUS = object()
+GENDER = {"male": r"^(male|man|men)\b", "man": r"^(male|man|men)\b",
+          "female": r"^(female|woman|women)\b", "woman": r"^(female|woman|women)\b"}
+
+
+def eeo_option(label: str, value: str, options: list[str]):
+    """The option that says what your profile says, in this form's words; AMBIGUOUS when the form
+    splits your answer into choices the profile doesn't decide between ("Asian" with East, South
+    and Southeast Asian listed); None to fall back to plain matching. Forms word these many ways:
+    "Male"/"Man", "No"/"No, I am not a veteran or active member", "I am not a protected veteran"."""
+    said, label = norm(value), label.lower()
+    plain = [(o, norm(o)) for o in options]
+    if re.search(r"gender|\bsex\b", label) and said in GENDER:
+        hit = next((o for o, n in plain if re.search(GENDER[said], n)), None)
+        return hit
+    if re.search(r"veteran|armed forces|military", label):
+        negative = said.startswith("no") or " not " in f" {said} "
+        if negative:
+            return next((o for o, n in plain if re.match(r"no\b", n) or
+                         (re.search(r"\bnot\b", n) and re.search(r"veteran|member|served", n))), None)
+    if re.search(r"disabilit", label) and said in ("no", "none"):
+        return next((o for o, n in plain if re.match(r"no\b", n) or re.search(r"do not have|don t have", n)), None)
+    if re.search(r"race|ethnic", label):
+        exact = next((o for o, n in plain if n == said), None)
+        if exact:
+            return exact
+        close = [o for o, n in plain if re.search(rf"\b{re.escape(said)}\b", n)]
+        if len(close) == 1:
+            return close[0]
+        if len(close) > 1:
+            return AMBIGUOUS
+        # Your profile is more specific than the form ("South Asian" when it lists only "Asian").
+        wider = [o for o, n in plain if n and re.search(rf"\b{re.escape(n)}$", said)]
+        if len(wider) == 1:
+            return wider[0]
+    return None
+
+
 def education_value(profile: dict, part: str, index: int):
     """One part of your degree number `index` (in your resume's order), or None."""
     degrees = profile.get("education") or []
@@ -176,8 +223,77 @@ def education_value(profile: dict, part: str, index: int):
             "start-month": start[0], "start-year": start[1], "end-month": end[0], "end-year": end[1]}[part]
 
 
+# Metro areas: a form lists "Foster City, CA" or "Jersey City", you list "San Francisco".
+METROS = {
+    "new york": r"new york|nyc|manhattan|brooklyn|queens|bronx|jersey city|hoboken|long island|white plains|stamford",
+    "los angeles": r"los angeles|\bla\b|santa monica|culver city|pasadena|burbank|glendale|playa vista|"
+                   r"el segundo|torrance|long beach|irvine|venice|hawthorne|marina del rey",
+    "miami": r"miami|fort lauderdale|boca raton|coral gables|doral|west palm",
+    "las vegas": r"las vegas|vegas|henderson",
+    "san francisco": r"san francisco|\bsf\b|bay area|foster city|san mateo|redwood city|menlo park|palo alto|"
+                     r"mountain view|south san francisco|burlingame|oakland|berkeley|emeryville|san bruno|brisbane",
+    "san jose": r"san jose|santa clara|sunnyvale|cupertino|milpitas|campbell|los gatos|fremont",
+    "chicago": r"chicago|evanston|oak brook|schaumburg",
+}
+OFFICE_QUESTION = re.compile(
+    r"which (office|location|site|city|hub)|(office|location|site|city)s? (are you|you are|would you|do you|you'?d)"
+    r"( be)? (applying|interested|prefer|like|want|open|willing)|preferred (office|work )?(location|office|site|city)|"
+    r"(location|office) preference|which of (our|these|the following) (offices|locations|sites)|"
+    r"select (the |your )?(location|office)s?")
+
+
+HEARD = re.compile(r"how did you (hear|find|learn|come across)|where did you (hear|find|see)|which channel|"
+                   r"source of (this )?(application|referral)|how were you referred|referral source")
+CAREERS = re.compile(r"career|jobs? (page|site)|company (web)?site|our (web)?site|corporate (web)?site|"
+                     r"company page|official (web)?site|website")
+
+
+def careers_page(field: dict, job: dict):
+    """You always found it on the company's own careers page: that option, in the form's words."""
+    options = field.get("options") or []
+    company = norm(job.get("company") or "")
+    if options:
+        hits = [o for o in options if CAREERS.search(o.lower()) and not re.search(r"fair|event|linkedin|glassdoor|"
+                                                                                   r"indeed|handshake|referr|campus|universit|school|college|careerbuilder|built ?in|monster|ziprecruiter|dice|board|simplify|wellfound|angel|society|center|centre|professor|club|nsbe|bank\b", o.lower())]
+        # "SharkNinja Career Website" before a generic "Website".
+        hits.sort(key=lambda o: (not (company and company.split()[0] in norm(o)), not re.search("career", o.lower())))
+        if hits:
+            return [hits[0]] if field["kind"] == "multiselect" else hits[0]
+        return None  # No careers-page option: left for the usual answers.
+    if field["kind"] in ("text", "textarea"):
+        return f'{job.get("company") or "The company"}\'s careers page'
+    return None
+
+
+def office_order(options: list[str], order: list[str]) -> list[str]:
+    """The form's options in your order: your cities (each with its metro area) first, the rest after."""
+    def rank(option):
+        text = option.lower()
+        for i, city in enumerate(order):
+            if re.search(METROS.get(city.lower(), re.escape(city.lower())), text):
+                return i
+        return len(order) + (1 if DECLINE.search(option) or re.search(r"^other\b", text) else 0)
+    return sorted(options, key=lambda o: (rank(o), options.index(o)))
+
+
 def from_profile(field: dict, profile: dict, job: dict) -> tuple[object, str] | None:
     """A value from profile.yaml for questions with a known meaning, or None."""
+    if HEARD.search(field["label"].lower()):
+        heard = careers_page(field, job)
+        if heard:
+            return heard, "profile: their own careers page"
+    order = (profile.get("preferences") or {}).get("location_order") or []
+    if order and OFFICE_QUESTION.search(field["label"].lower()) and not re.search(r"current|live|reside", field["label"].lower()):
+        options = field.get("options") or []
+        if field["kind"] == "select" and options:
+            return office_order(options, order)[0], "profile: your location order"
+        if field["kind"] == "multiselect" and options:
+            # Open to all: every real location, in your order.
+            return [o for o in office_order(options, order) if not DECLINE.search(o)
+                    and not re.match(r"other\b", o.strip().lower())], "profile: open to all, your order"
+        if field["kind"] in ("text", "textarea") and not options:
+            return ("Open to all locations; in order of preference: " + ", ".join(order) + ", then any other."), \
+                "profile: your location order"
     contact = profile.get("contact", {})
     auth = profile.get("work_authorization", {})
     education = (profile.get("education") or [{}])[0]
@@ -196,7 +312,8 @@ def from_profile(field: dict, profile: dict, job: dict) -> tuple[object, str] | 
         "first_name": first, "last_name": last.strip(), "email": contact.get("email"),
         "phone": contact.get("phone"), "preferred_name": contact.get("preferred_name"),
         "country": contact.get("country", "United States"),
-        "candidate-location": (contact.get("location") or "").split(",")[0].strip(),
+        # The form's city search knows "New York", not "New York City".
+        "candidate-location": (contact.get("location") or "").split(",")[0].replace("New York City", "New York").strip(),
         "resume": "resume",
         "gender": eeo.get("gender"), "race": eeo.get("race_ethnicity"),
         "hispanic_ethnicity": eeo.get("hispanic_latino"),
@@ -298,6 +415,12 @@ def from_profile(field: dict, profile: dict, job: dict) -> tuple[object, str] | 
             if missing.get("instead"):
                 return missing["instead"], f"profile: “{missing['value']}” isn't in this form's list"
             return None
+    if field["kind"] in ("select", "multiselect") and field["options"] and demographic:
+        chosen = eeo_option(label, str(value), field["options"])
+        if chosen is AMBIGUOUS:
+            return None  # Left for you: guessing a subgroup would put words in your mouth.
+        if chosen:
+            return ([chosen] if field["kind"] == "multiselect" else chosen), "profile"
     if field["kind"] in ("select", "multiselect") and field["options"]:
         index = pick_option(field["options"], str(value), loose=True)
         if index is None and re.search(r"\bgraduat", label) and month:

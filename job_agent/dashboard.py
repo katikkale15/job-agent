@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from email.parser import BytesParser
 from email.policy import default as email_policy
 
-from . import (actions, answers, claude_login, config, first_read, history, matching, packets, people, resumes, sources,
+from . import (actions, answers, claude_login, config, first_read, history, matching, packets, people, resumes, salary, sources,
                stopping, strategy, systems, trace)
 from . import llm as llm_models
 from .chat import ChatStore, Turns
@@ -30,7 +30,7 @@ from .worker import DB_PATH
 LOG_PATH = config.DATA_DIR / "logs" / "worker.log"
 STATIC = Path(__file__).parent / "static"
 # The page's style and scripts, served from static/ at these addresses.
-ASSETS = {"/style.css": "dashboard.css", "/live.js": "live.js", "/people.js": "people.js",
+ASSETS = {"/style.css": "dashboard.css", "/live.js": "live.js", "/people.js": "people.js", "/copy.js": "copy.js",
           "/trace.js": "trace.js", "/assistant/chat.js": "chat.js"}
 QUEUE = ("prepared", "needs_you", "approved", "submitting")
 PREPARES = ("prepare", "link")  # Task kinds that prepare a job (link: from a pasted link).
@@ -49,6 +49,15 @@ STATUS_WORDS = {
 
 def say(status: str) -> str:
     return STATUS_WORDS.get(status, status.replace("_", " "))
+
+
+def pay_tag(job: dict, long: bool = False) -> str:
+    """What the job pays, when its posting or list says ("$40–50/hr"); nothing when unknown."""
+    pay = json.loads(job["details"] or "{}").get("salary")
+    if not pay:
+        return ""
+    said = f' title="As the posting says: {esc(pay.get("text", ""))}"'
+    return f'<span class="tag pay"{said}>{esc(salary.short(pay))}</span>' + (" · " if long else " ")
 
 
 def pill(status: str) -> str:
@@ -127,9 +136,26 @@ class Dashboard:
 
 
 
-NAV = [("/", "Today"), ("/assistant", "Assistant"), ("/search", "Search"), ("/jobs", "Ranked jobs"),
-       ("/queue", "Approval queue"), ("/applications", "Applications"),
-       ("/resumes", "Resumes"), ("/profile", "Profile"), ("/activity", "Activity"), ("/how", "How it works")]
+# The menu in two groups: the daily path (find, review, track) and, set apart, what you set up
+# once and come back to rarely. Same pages and addresses as before; only the order and weight changed.
+NAV_DAILY = [("/", "Today"), ("/status", "Status"), ("/jobs", "Ranked jobs"), ("/queue", "To review"),
+             ("/applications", "Applications"), ("/assistant", "Assistant")]
+NAV_SETUP = [("/search", "Search"), ("/resumes", "Resumes"), ("/profile", "Profile"), ("/activity", "Activity"),
+             ("/how", "How it works")]
+NAV = NAV_DAILY + NAV_SETUP
+
+
+def nav_counts(app: "Dashboard") -> dict:
+    """Small counts beside menu items: what's waiting on you, and what's ready to review."""
+    try:
+        rows = dict(app.tracker.db.execute(
+            "SELECT status, COUNT(*) FROM jobs WHERE status IN ('prepared','needs_you','approved') GROUP BY status").fetchall())
+        asked = app.tracker.db.execute("SELECT COUNT(*) FROM tasks WHERE status = 'waiting'").fetchone()[0]
+    except Exception:  # noqa: BLE001 - a count is decoration; the page still renders.
+        return {}
+    return {"/": (asked, "bad", "question(s) waiting for you") if asked else None,
+            "/queue": ((rows.get("prepared", 0) + rows.get("needs_you", 0)), "", "ready to review or answer")
+            if rows.get("prepared", 0) + rows.get("needs_you", 0) else None}
 
 
 def labeler(items: list[dict], profile: dict | None = None):
@@ -164,7 +190,14 @@ def layout(app: Dashboard, active: str, body: str, flash: str = "", refresh: boo
            title: str = "") -> bytes:
     """A page: the header with `active` highlighted, then `body`. `title` names the browser tab
     (default: the page's name in the menu)."""
-    nav = "".join(f'<a href="{h}" class="{"on" if h == active else ""}">{t}</a>' for h, t in NAV)
+    counts = nav_counts(app)
+
+    def item(h, t):
+        badge = counts.get(h)
+        tag = f'<span class="badge {badge[1]}" title="{badge[0]} {badge[2]}">{badge[0]}</span>' if badge else ""
+        return f'<a href="{h}" class="{"on" if h == active else ""}">{t}{tag}</a>'
+    nav = ("".join(item(h, t) for h, t in NAV_DAILY) + '<span class=navsep></span><span class=setup>'
+           + "".join(item(h, t) for h, t in NAV_SETUP) + "</span>")
     title = title or dict(NAV).get(active, "")
     chip = (f'<a class="chip" href="/connect"><span class="dot {"off" if app.llm_missing else "on"}"></span>'
             f'{esc(app.connection)}</a>')
@@ -226,7 +259,7 @@ TASK_LABELS = {
     "cover_letter": "Cover letter", "form_answers": "Application answers and essays",
     "explore": "Filling unfamiliar forms (agent)", "people": "Finding people to contact (agent)",
     "outreach": "Emails and LinkedIn notes to them", "web_search": "Web searches (when no search key is set)",
-    "discover": "Discovering companies on job sites",
+    "discover": "Discovering companies on job sites", "ats_keywords": "ATS keywords of a posting (job-agent ats)",
 }
 MODEL_NAMES = {"claude-haiku-5-5": "Haiku 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-opus-5-5": "Opus 5.5"}
 
@@ -361,13 +394,24 @@ def tray(app: Dashboard) -> str:
     """Background work on every page: what's running, what's waiting, and what failed lately."""
     from . import worker
 
-    tasks = app.tracker.tasks(40)
-    active = [t for t in tasks if t["status"] in ("queued", "running", "stopping", "waiting")]
+    # Waiting and running tasks whatever their number, then the next few queued (the oldest run
+    # first), and the rest of the queue as a count: the newest 40 by number were all far-off queued
+    # prepares in a long run, which hid the ones running and the questions waiting for you.
+    db = app.tracker.db
+    rows = lambda sql: [dict(r) for r in db.execute(sql)]  # noqa: E731
+    now_on = rows("SELECT * FROM tasks WHERE status IN ('waiting','running','stopping') ORDER BY id")
+    upcoming = rows("SELECT * FROM tasks WHERE status = 'queued' ORDER BY id LIMIT 1")
+    more = db.execute("SELECT COUNT(*) FROM tasks WHERE status = 'queued'").fetchone()[0] - len(upcoming)
     since = utc_days_ago(2 / 24)
-    failed = [t for t in tasks if t["status"] == "failed" and t["updated_at"] >= since and t["id"] > app.tray_seen]
+    failed = [t for t in rows(f"SELECT * FROM tasks WHERE status = 'failed' AND updated_at >= '{since}' "
+                              f"AND id > {int(app.tray_seen)} ORDER BY updated_at DESC LIMIT 3")]
+    active = now_on + upcoming
+    tasks = active + failed
     if not active and not failed:
         return '<div id=tray hidden></div>'
-    items = [task_line(app, t, tasks) for t in reversed(active)]
+    items = [task_line(app, t, tasks) for t in active]
+    if more > 0:
+        items.append(f'<li class=muted>…and {more} more queued. <a href="/">Progress on Today</a></li>')
     for task in failed[:3]:
         about = app.tracker.get(task["job_id"]) if task["job_id"] else None
         happened, todo = plain_error(task["result"] or "")
@@ -379,9 +423,10 @@ def tray(app: Dashboard) -> str:
         items.append('<li class=bad><b>Background work isn\'t running,</b> so queued tasks can\'t start. '
                      + form(app, "/start-worker", "Start it") + '</li>')
     clear = form(app, "/tray/clear", "Hide failures") if failed else ""
-    head = (f'{len(active)} running or waiting' if active else "Recent problems") + (
+    head = (f'{len(now_on)} running or waiting, {len(upcoming) + max(0, more)} queued' if active else "Recent problems") + (
         f' · {len(failed)} failed' if failed and active else "")
-    return (f'<div id=tray{" data-active" if active else ""}><details open><summary><b>Background work</b> '
+    needs_you = any(t["status"] == "waiting" for t in now_on) or stalled
+    return (f'<div id=tray{" data-active" if active else ""}><details{" open" if needs_you else ""}><summary><b>Background work</b> '
             f'<span class=muted>{head}</span></summary><ul>{"".join(items)}</ul>{clear}</details></div>')
 
 
@@ -488,7 +533,7 @@ def wants_step(app: Dashboard) -> str:
             f'engineering internships for summer 2027, ideally at product companies. Not interested in sales.">'
             f'{esc(prefs.get("description", ""))}</textarea>'
             f'<div class=row style="gap:18px;margin-top:10px">{boxes}</div>'
-            f'<p style="margin:12px 0 4px"><b>Where?</b> <span class=muted>(one per line; "Remote" for remote in the '
+            f'<p style="margin:12px 0 4px"><b>Where?</b> <span class=muted>(one per line; "United States" for anywhere in the US; "Remote" for remote in the '
             f'US; empty for anywhere)</span></p><textarea name=locations style="min-height:60px" placeholder="New York, '
             f'NY&#10;Remote">{esc(chr(10).join(places))}</textarea>'
             f'<p style="margin:12px 0 4px"><b>Internship season</b> <span class=muted>(e.g. Summer 2027; empty for '
@@ -599,9 +644,55 @@ def first_review_note(app: Dashboard, job: dict) -> str:
             f'buttons): every line comes from your master resume, but read them as the hiring manager would.</li>'
             f'<li><b>The Review tab</b>: how to apply, and a hiring manager\'s quick first read.</li></ol>'
             f'<p style="margin:0">Happy with it? <b>Approve</b> it. Approving doesn\'t send anything: you submit '
-            f'approved applications from the <a href="/queue">Approval queue</a>, and you can watch the form being '
+            f'applications you submit from <a href="/queue">To review</a>, and you can watch the form being '
             f'filled in Chrome.</p><div class=row style="margin-top:10px">'
             f'{form(app, "/setup/review-seen", "Got it", {"job_id": job["id"]})}</div></div>')
+
+
+def held_card(app: Dashboard, held: dict) -> str:
+    """A run you paused: what's waiting, and one button to carry on."""
+    total = sum(held.values())
+    if not total:
+        return ""
+    what = " and ".join(f"{n} {TASK_NAMES.get(k, k).lower()}" for k, n in sorted(held.items(), key=lambda kv: -kv[1]))
+    return (f'<div class="card run held"><div class=row style="justify-content:space-between"><div><h2 style="margin:0">'
+            f'Run paused</h2><p class=muted style="margin:4px 0 0">{esc(what)} task(s) are on hold. Nothing new is '
+            f'prepared until you resume.</p></div><div class=row>'
+            + form(app, "/resume-held", f"Resume {total}", primary=True)
+            + quiet(form(app, "/drop-held", "Discard them"))
+              .replace("<button", '<button title="Take them off hold for good; the jobs stay under New, to prepare one by one"', 1)
+            + '</div></div></div>')
+
+
+def run_card(app: Dashboard, queued: dict) -> str:
+    """A long run at a glance: what's left, what came of the last day's prepares, and roughly when
+    it'll be through (from how long recent prepares took). Nothing when the queue is empty."""
+    left = queued.get("prepare", 0) + queued.get("link", 0)
+    if not left:
+        return ""
+    db = app.tracker.db
+    day = db.execute("SELECT j.status, COUNT(*) FROM tasks t JOIN jobs j ON j.id = t.job_id WHERE t.kind = 'prepare' "
+                     "AND t.status IN ('done','failed') AND t.updated_at >= datetime('now','-1 day') GROUP BY j.status").fetchall()
+    outcome = dict(day)
+    done = sum(outcome.values())
+    running = db.execute("SELECT COUNT(*) FROM tasks WHERE kind = 'prepare' AND status = 'running'").fetchone()[0]
+    paused = db.execute("SELECT result FROM tasks WHERE status = 'queued' AND result LIKE 'Waiting:%' LIMIT 1").fetchone()
+    pace = db.execute("SELECT COUNT(*) FROM tasks WHERE kind = 'prepare' AND status IN ('done','failed') "
+                      "AND updated_at >= datetime('now','-2 hours')").fetchone()[0] / 2
+    hours = left / pace if pace >= 1 else None
+    eta = ("working out the pace" if hours is None else "under an hour left" if hours < 1 else
+           f"about {hours:.0f} hour{'s' if round(hours) != 1 else ''} left at {pace:.0f} an hour")
+    ready = outcome.get("prepared", 0) + outcome.get("approved", 0) + outcome.get("needs_you", 0)
+    parts = [f"<b>{ready}</b> ready to review", f"<b>{outcome.get('filtered_out', 0)}</b> set aside (low fit or filters)",
+             f"<b>{outcome.get('failed', 0) + outcome.get('closed', 0)}</b> failed or closed"]
+    total = left + done
+    bar = round(100 * done / total) if total else 0
+    return (f'<div class="card run"><div class=row style="justify-content:space-between"><h2 style="margin:0">Preparing '
+            f'applications</h2><span class=muted>{running} running · {left} queued · {eta}</span></div>'
+            f'<div class=progress><span style="width:{bar}%"></span></div>'
+            f'<p class=muted style="margin:6px 0 0">Last 24 hours: {" · ".join(parts)}. '
+            f'<a href="/queue">Review what\'s ready</a>.</p>'
+            + (f'<p class="warn" style="margin:6px 0 0">{esc(paused[0])}</p>' if paused else "") + "</div>")
 
 
 def page_today(app: Dashboard, flash: str) -> bytes:
@@ -615,40 +706,69 @@ def page_today(app: Dashboard, flash: str) -> bytes:
                     f'<b>{counts[s]}</b><span class="muted">{say(s)}</span></a>'
                     for s in ("found", "prepared", "needs_you", "approved", "submitted", "filtered_out")
                     if s in counts)
-    tasks = app.tracker.tasks(12)
+    # What the Tasks card shows: every question waiting for you, what's running now, then the latest
+    # finished. Not the newest by number: with a long queue those are all far-off queued ones, and
+    # a CAPTCHA question asked by an older task never appeared here.
+    db = app.tracker.db
+    pick = lambda where, limit: [dict(r) for r in db.execute(  # noqa: E731
+        f"SELECT * FROM tasks WHERE {where} ORDER BY updated_at DESC LIMIT {limit}")]
+    tasks = (pick("status = 'waiting'", 20) + pick("status IN ('running','stopping')", 12)
+             + pick(f"status IN ('done','failed','stopped') AND COALESCE(result, '') NOT LIKE '{HELD}%'", 10))
+    held = dict(db.execute(f"SELECT kind, COUNT(*) FROM tasks WHERE status = 'stopped' AND result LIKE '{HELD}%' "
+                           "GROUP BY kind").fetchall())
+    queued = dict(db.execute("SELECT kind, COUNT(*) FROM tasks WHERE status = 'queued' GROUP BY kind").fetchall())
     # Reload while the worker is busy, but not while it waits for you to type.
     waiting = any(t["status"] == "waiting" for t in tasks)
-    running = not waiting and any(t["status"] in ("queued", "running", "stopping") for t in tasks)
+    running = not waiting and (bool(queued) or any(t["status"] in ("running", "stopping") for t in tasks))
     rows, explained = [], set()
     for task in tasks:
         reply = ""
         if task["status"] == "waiting":
-            reply = (f'<div class="card" style="margin:8px 0 0"><b>{esc(task["question"])}</b>'
-                     + form(app, "/reply", "Send", {"task_id": task["id"]}, True,
-                            '<input type=text name=answer autofocus style="max-width:260px;margin-right:8px">')
-                     + "</div>")
+            reply = '<div class=muted style="font-size:12px">Answer it above.</div>' 
         if task["status"] == "queued" or (task["status"] == "running" and task["kind"] in stopping.STOPPABLE):
             reply += form(app, "/stop-task", "Stop" if task["status"] == "running" else "Cancel", {"task_id": task["id"]})
         about = app.tracker.get(task["job_id"]) if task["job_id"] else None
         job = (f'<br><a href="/job/{about["id"]}">{esc(about["title"])} at {esc(about["company"])}</a>'
                if about else "")
         result = (task["result"] or "")[:160]
+        if task["status"] in ("running", "waiting", "stopping") and task["kind"] in PREPARES:
+            # An older run's result isn't this one's: say where this one has got to.
+            state = prepare_progress(app, about["id"]) if about else None
+            result = f'{state["current"]["name"]}…' if state and state.get("current") else ""
         if task["status"] == "failed":
             result = " ".join(plain_error(task["result"] or ""))
         if task["kind"] == "prepare" and re.fullmatch(r"[a-z_]+", result):  # A status: say why,
             latest = about and about["id"] not in explained  # with the job's reason for its newest run only.
             result = say(result) + (f": {about['reason']}" if latest and about["reason"] else "")
             explained.add(task["job_id"])
+        # A prepare that ran to its end is "done" whatever came of it: show what came of it.
+        shown = task["status"]
+        if shown == "done" and task["kind"] in PREPARES:
+            text = task["result"] or ""
+            shown = ("failed" if text.startswith("Failed") else "needs_you" if text.startswith("Needs you") else
+                     "filtered_out" if text.startswith("Not prepared") else "prepared" if text.startswith("Prepared") else shown)
         rows.append(f'<tr><td>{task["id"]}</td><td>{esc(TASK_NAMES.get(task["kind"], task["kind"]))}{job}</td>'
-                    f'<td>{pill(task["status"])}{reply}</td>'
+                    f'<td>{pill(shown)}{reply}</td>'
                     f'<td class="muted">{esc(result[:220])}</td></tr>')
+    asking = "".join(f'<div class="flash warn"><b>Waiting for you:</b> {esc(t["question"])}'
+                     + (f' <a href="/job/{t["job_id"]}">(the job)</a>' if t["job_id"] else "")
+                     + form(app, "/reply", "Send", {"task_id": t["id"]}, True,
+                            '<input type=text name=answer placeholder="done" style="max-width:220px;margin:8px 8px 0 0">')
+                     + '<div class=muted style="margin-top:6px">A CAPTCHA or sign-in is in Job Agent\'s own Chrome window '
+                     '(a second Chrome in your Dock or Cmd+Tab). If no one answers in 5 minutes, the job waits as "needs '
+                     'you" and the others continue.</div></div>'
+                     for t in tasks if t["status"] == "waiting")
     body = f"""
     <h1>Today</h1>
+    {asking}
+    {run_card(app, queued)}
+    {held_card(app, held)}
     {link_card(app)}
     <div class="stats">{stats}</div>
     <div class="card" style="margin-top:16px"><div class="row">
       {form(app, "/refresh", "Refresh job lists", primary=True)}
       {form(app, "/discover", "Discover companies")}
+      {form(app, "/salaries", "Look up salaries")}
       {form(app, "/prepare-top", "Prepare top matches", extra='<input type=number name=count value=3 min=1 max=20 style="width:70px;margin-right:6px">')}
       <span class="muted">Submitted today: {app.tracker.submitted_today()} of {app.settings.daily_submit_limit}
       · {esc(app.connection)}</span>
@@ -661,9 +781,11 @@ def page_today(app: Dashboard, flash: str) -> bytes:
     <div class=row style="margin-top:8px"><button class=primary>Open in the assistant</button>
     <span class=muted>It can find, prepare and fix applications, edit your resume and profile, and search the web.
     Nothing is submitted until you confirm.</span></div></form></div>
-    <div class="card"><h2>Tasks</h2><table><tr><th>#</th><th>Task</th><th>Status</th><th>Result</th></tr>
+    {results_card(app)}
+    <details class="card tasks"{" open" if running else ""}><summary><b>Task log</b> <span class=muted style="font-weight:400;font-size:13px">the
+    background tasks themselves, running now and latest finished · <a href="/activity">all activity</a></span></summary><table><tr><th>#</th><th>Task</th><th>Status</th><th>Result</th></tr>
     {"".join(rows) or '<tr><td colspan=4 class=muted>Nothing yet. Refresh the job lists to start.</td></tr>'}
-    </table></div>"""
+    </table></details>"""
     return layout(app, "/", body, flash, refresh=running)
 
 
@@ -732,35 +854,156 @@ def outreach_card(app: Dashboard) -> str:
             f'each job\'s page to stop the reminders.</p></div><script src="/people.js"></script>')
 
 
-def page_queue(app: Dashboard, flash: str) -> bytes:
-    rows, selectable = [], 0
-    blank = {j["id"] for j in waiting_on_you(app)}
+HELD = "Held: you paused the run"
+
+
+def school_dates_card(app: Dashboard, waiting: list) -> str:
+    """The questions most applications wait on are your school dates (forms ask month and year;
+    resumes give a year, or a term): set once here, filled into every application asking."""
+    from .answers import EDUCATION_ROW, MONTHS, month_year
+
+    blanks = sum(1 for _, packet in waiting for a in packets.missing(packet or {"answers": []})
+                 if EDUCATION_ROW.match(a["key"]))
+    degrees = config.load_profile().get("education") or []
+    if not blanks or not degrees:
+        return ""
+
+    def pick(name, chosen):
+        return (f'<select name={name}><option value="">Month</option>'
+                + "".join(f'<option{" selected" if m == chosen else ""}>{m}</option>' for m in MONTHS) + "</select>")
+
+    rows = []
+    for i, degree in enumerate(degrees):
+        (sm, sy), (em, ey) = month_year(degree.get("start")), month_year(degree.get("graduation"))
+        rows.append(f'<tr><td><b>{esc(degree.get("degree") or "")}</b> <span class=muted>{esc(degree.get("school") or "")}</span></td>'
+                    f'<td><div class=dates>{pick(f"sm{i}", sm)}<input name=sy{i} value="{esc(sy or "")}" placeholder="Year" '
+                    f'inputmode=numeric maxlength=4></div></td><td><div class=dates>{pick(f"em{i}", em)}<input name=ey{i} '
+                    f'value="{esc(ey or "")}" placeholder="Year" inputmode=numeric maxlength=4></div></td></tr>')
+    return (f'<div class="card answer-once"><h2>Your school dates <span class=muted style="font-weight:400">'
+            f'· {blanks} blank answer(s) across your applications</span></h2>'
+            '<p class=muted style="margin-top:0">Application forms ask for the month and year. Set them once: they '
+            'go into your profile and every application waiting on them.</p>'
+            f'<form method=post action="/school-dates"><input type=hidden name=token value="{app.token}">'
+            '<input type=hidden name=back value="/queue?show=answer">'
+            '<table class=compact><tr><th>Degree</th><th>Started</th><th>Finished (or expected)</th></tr>'
+            + "".join(rows) + '</table><div class=row style="margin-top:10px"><button class=primary>Save and fill '
+            'applications</button></div></form></div>')
+
+
+def shared_questions_card(waiting: list) -> str:
+    """Other questions several applications wait on: answered once on one job with "remember for
+    other applications", the rest pick it up."""
+    from collections import Counter
+
+    from .answers import EDUCATION_ROW
+
+    count, first = Counter(), {}
+    for job, packet in waiting:
+        for answer in packets.missing(packet or {"answers": []}):
+            if EDUCATION_ROW.match(answer["key"]):
+                continue
+            label = answer["label"].strip()
+            count[label] += 1
+            first.setdefault(label, job["id"])
+    shared = [(label, n) for label, n in count.most_common(8) if n > 1]
+    if not shared:
+        return ""
+    items = "".join(f'<li><a href="/job/{first[label]}#t-application">{esc(label[:140])}</a> '
+                    f'<span class=muted>· {n} applications</span></li>' for label, n in shared)
+    return ('<div class="card answer-once"><h2>Asked in several applications</h2><p class=muted style="margin-top:0">'
+            'Answer it on one job and tick “remember for other applications”, then press <b>Fill from profile</b> '
+            f'below.</p><ul class=plain>{items}</ul></div>')
+
+
+QUEUE_VIEWS = {"ready": "Ready to submit", "answer": "Needs your answers", "yourself": "Apply yourself",
+               "approved": "Submitting", "all": "All"}
+
+
+def page_queue(app: Dashboard, flash: str, show: str = "") -> bytes:
+    """Prepared applications, built to review many: a tab per state, the scores that matter in
+    columns (fit, ATS keyword match, how to apply), and one box to select every ready one."""
+    from . import systems
+
     advisor = strategy.Advisor(app.tracker, app.settings)
-    for job in app.tracker.with_status(*QUEUE, order="fit_score DESC, id"):
-        advice = advisor.advise(job, packets.load(job))
-        route = (f'<span class="pill {advice["route"]}">{advice["label"]}</span>'
-                 f'<div class=muted style="font-size:13px">{esc(advice["headline"])}</div>' if advice else "")
-        # Only complete packets can be approved; the others link to what's missing.
-        box = (f'<input type=checkbox name=ids value="{job["id"]}">'
-               if job["status"] == "prepared" and job["id"] not in blank else "")
-        selectable += bool(box)
-        rows.append(f'<tr><td>{box}</td><td><a href="/job/{job["id"]}">{esc(job["title"])}</a>'
-                    f'<div class=muted>{esc(job["company"])} · {esc((job["location"] or "")[:60])}</div></td>'
-                    f'<td>{esc(job["fit_score"])}</td><td style="max-width:320px">{route}</td>'
-                    f'<td>{pill(job["status"])}<div class=muted>{esc(job["reason"] or "")}</div></td></tr>')
-    approved = [j for j in app.tracker.with_status("approved")]
-    send = (form(app, "/submit", f"Submit {len(approved)} approved", {"ids": ",".join(str(j["id"]) for j in approved)}, True)
-            if approved else "")
-    body = f"""<h1>Approval queue</h1>
+    jobs = app.tracker.with_status(*QUEUE, order="fit_score DESC, id")
+    groups: dict[str, list] = {"ready": [], "answer": [], "yourself": [], "approved": []}
+    for job in jobs:
+        packet = packets.load(job)
+        blank = job["status"] == "needs_you" or (job["status"] == "prepared" and packet and packets.missing(packet))
+        key = ("yourself" if packet and packet.get("apply_yourself") else "answer" if blank else
+               "approved" if job["status"] in ("approved", "submitting") else "ready")
+        groups[key].append((job, packet))
+    order = ("ready", "answer", "yourself", "approved")
+    if show not in QUEUE_VIEWS:  # Opened plainly: the first tab with something in it.
+        show = next((k for k in order if groups[k]), "ready")
+    shown = [item for key in (order if show == "all" else (show,)) for item in groups[key]]
+    rows = []
+    for job, packet in shown:
+        advice = advisor.advise(job, packet)
+        route = (f'<span class="pill {advice["route"]}" title="{esc(advice["headline"])}">{advice["label"]}</span>'
+                 if advice else "")
+        ats = (packet or {}).get("ats")
+        if ats:
+            # The tailored page's match. (Your multi-page master holds more words, so comparing the
+            # one-page resume against it showed a "drop" on nearly every row: noise, not news.)
+            score = ats["after"]["score"]
+            ats_cell = f'<b class="{"good" if score >= 70 else "warn" if score >= 50 else "bad"}">{score}</b>'
+        else:
+            ats_cell = '<span class=muted>–</span>'
+        auto = job["ats"] in systems.SUPPORTED
+        where = (f'<span class="tag {"auto" if auto else ""}" title="{"Job Agent submits it after you approve" if auto else "You submit it yourself, with the prepared resume and answers"}">'
+                 f'{esc(job["ats"] or "site")}{" · auto" if auto else ""}</span>')
+        missing = len(packets.missing(packet)) if packet else 0
+        box = ""
+        state = (f'<a class="button small" href="/job/{job["id"]}/apply">Apply yourself →</a>' if packet and packet.get("apply_yourself") else
+                 f'<a href="/job/{job["id"]}" class=warn>Answer {missing} →</a>' if missing else
+                 f'<a href="/job/{job["id"]}" class=muted>Submitting…</a>' if job["status"] in ("approved", "submitting") else
+                 pill(job["status"]) if job["status"] != "prepared" else
+                 f'<a class="button primary small" href="/job/{job["id"]}">Review &amp; submit →</a>')
+        if job["status"] == "needs_you" and job["reason"]:
+            # One line of why; all of it on hover. The common ones in a word.
+            reason = job["reason"]
+            short = ("CAPTCHA to solve" if re.search(r"captcha|human.?(check|verification)|slide right", reason, re.I) else
+                     "Needs an account" if re.search(r"needs an account|create one", reason, re.I) else
+                     "Verification code" if re.search(r"verification code", reason, re.I) else
+                     "Browser closed mid-way" if re.search(r"TargetClosed|browser has been closed", reason) else
+                     reason.removeprefix("It asked you: ")[:70] + ("…" if len(reason) > 70 else ""))
+            state += f'<div class=muted style="font-size:12px" title="{esc(reason)}">{esc(short)}</div>'
+            if not packet:
+                state += '<div style="margin-top:4px">' + prepare_button(app, job) + "</div>"
+        band = "b-high" if (job["fit_score"] or 0) >= 80 else "b-mid" if (job["fit_score"] or 0) >= 60 else "b-low"
+        rows.append(f'<tr><td>{box}</td><td><a href="/job/{job["id"]}"><b>{esc(job["title"])}</b></a>'
+                    f'<div class=muted>{esc(job["company"])} · {esc((job["location"] or "")[:50])} {pay_tag(job)}{where}</div></td>'
+                    f'<td><span class="score {band}">{esc(job["fit_score"] if job["fit_score"] is not None else "–")}</span></td>'
+                    f'<td>{ats_cell}</td><td>{route}</td><td>{state}</td></tr>')
+    tabs = "".join(f'<a class="tab{" on" if key == show else ""}" href="/queue?show={key}">{label}'
+                   f' <span class=muted>{len(groups[key]) if key != "all" else len(jobs)}</span></a>'
+                   for key, label in QUEUE_VIEWS.items())
+    approved = groups["approved"]
+    send = ""  # Each approved application is submitted from its own final check, after you've seen it.
+    left = max(0, app.settings.daily_submit_limit - app.tracker.submitted_today()) if hasattr(app.tracker, "submitted_today") else None
+    empty = {"ready": "Nothing ready right now. Applications appear here as they're prepared.",
+             "answer": "No application is waiting on an answer from you.",
+             "yourself": "Nothing to apply to by hand. A site with a CAPTCHA lands here, with everything ready to copy.",
+             "approved": "Nothing is being submitted."}
+    selectable = any("class=pick" in r for r in rows)
+    helpers = (school_dates_card(app, groups["answer"]) + shared_questions_card(groups["answer"])
+               if show in ("answer", "all") and groups["answer"] else "")
+    refill = (form(app, "/fill-from-profile", "Fill from profile", {"back": f"/queue?show={show}"})
+              .replace("<button", '<button title="Fill blank answers your profile and saved answers can now give"', 1)
+              if groups["answer"] else "")
+    body = f"""<div class=pagehead><h1>To review</h1><p class=muted>Open one, read the resume, letter and answers,
+    then press Submit (or ask for changes). Nothing is sent until you do.
+    {f"{left} more can be submitted today." if left is not None else ""}</p></div>
+    <div class="tabs filters">{tabs}<span class=spacer></span>{refill}</div>
+    {helpers}
     <form method=post action="/approve"><input type=hidden name=token value="{app.token}">
-    <div class="card"><table><tr><th></th><th>Job</th><th>Fit</th><th>How to apply</th><th>Status</th></tr>
-    {"".join(rows) or '<tr><td colspan=5 class=muted>Nothing waiting for you. Prepared applications land here for '
-     'you to check and approve; nothing is sent until you do. Paste a job link on <a href="/">Today</a>, or press '
-     '<b>Prepare</b> on a job in <a href="/jobs">Ranked jobs</a>.</td></tr>'}
-    </table><div class="row" style="margin-top:12px">{'<button class=primary>Approve selected</button>' if selectable else
-    '<span class=muted>Nothing here can be approved yet: open a job and answer its open questions first.</span>' if rows
-    else ""}</div></div></form>
-    <div class="row">{send}</div>"""
+    <div class="card flush"><table class=queue><tr><th>{'<input type=checkbox aria-label="Select all" onclick="for(const b of document.querySelectorAll(\'.pick\'))b.checked=this.checked">' if selectable else ''}</th>
+    <th>Job</th><th title="How well you fit the posting, requirement by requirement">Fit</th>
+    <th title="ATS keyword match of the tailored resume">ATS</th><th>How to apply</th><th></th></tr>
+    {"".join(rows) or f'<tr><td colspan=6 class=muted style="padding:24px">{empty.get(show, empty["ready"])}</td></tr>'}
+    </table></div>
+    </form><div class="row">{send}</div>"""
     return layout(app, "/queue", body, flash)
 
 
@@ -804,8 +1047,10 @@ def page_jobs(app: Dashboard, status: str, flash: str, query: str = "", page: in
                  if advice and advice["route"] != "apply" else "")
         why = json.loads(job["details"] or "{}").get("match", {}).get("why", "") if kind == "match" else ""
         if job["status"] == "found":
-            act = (prepare_button(app, job) + " "
-                   + quiet(form(app, "/skip", "Not interested", {"job_id": job["id"], "back": f"/jobs?status={status}{keep}&page={page}"})))
+            act = ('<div class=acts>' + prepare_button(app, job)
+                   + quiet(form(app, "/skip", "Skip", {"job_id": job["id"], "back": f"/jobs?status={status}{keep}&page={page}"}))
+                   .replace("<button", '<button title="Not interested: set it aside (undo on the Not interested tab)"', 1)
+                   + '</div>')
         elif job["status"] in ("failed", "rejected", "skipped", "closed", "filtered_out"):
             act = form(app, "/requeue", "Move back to New", {"job_id": job["id"]})
         else:
@@ -818,7 +1063,7 @@ def page_jobs(app: Dashboard, status: str, flash: str, query: str = "", page: in
         rows.append(f'<tr class="{"below" if below else ""}"><td>{badge}</td>'
                     f'<td><a href="/job/{job["id"]}">{esc(job["title"])}</a>'
                     f'<div class=muted>{esc(job["company"])} · {esc((job["location"] or "")[:70])} · '
-                    f'<a href="{esc(job["url"])}" target=_blank rel=noopener>posting ↗</a></div>'
+                    f'{pay_tag(job)}<a href="{esc(job["url"])}" target=_blank rel=noopener>posting ↗</a></div>'
                     f'{f"<div class=src>{esc(why)}</div>" if why else ""}{route}{also_listed(others)}</td>'
                     f'<td class=muted style="white-space:nowrap">{esc((job["posted_at"] or "")[:10])}'
                     f'<div class=src>{esc(job["ats"] or "")}</div></td>'
@@ -1009,7 +1254,13 @@ def people_settings(prefs: dict) -> str:
     own email and send it. Untick all to turn this off.</p>
     <div style="display:grid;gap:6px">{boxes}</div>
     <p style="margin:12px 0 4px"><b>People per job</b></p>
-    <select name=people_per_job style="width:auto">{options}</select></div>"""
+    <select name=people_per_job style="width:auto">{options}</select>
+    <p style="margin:12px 0 4px"><b>When to look</b></p>
+    <select name=people_when style="width:auto">{"".join(
+        f'<option value="{k}"{" selected" if prefs.get("people_when", "prepared") == k else ""}>{label}</option>'
+        for k, label in (("prepared", "For every prepared application"),
+                         ("approved", "Only for applications you approve (uses far less of your Claude plan)")))}
+    </select></div>"""
 
 
 SETTLED = ("profile", "saved", "approved earlier", "you")  # Answers you already gave, filled in code.
@@ -1089,6 +1340,39 @@ def fit_card(fit: dict, flags: bool = False) -> str:
 
 
 NOT_PREPARED = {"filtered_out": "Set aside", "failed": "Preparing failed", "closed": "The posting has closed"}
+
+
+def ats_card(ats: dict | None) -> str:
+    """The posting's keywords in your master resume and in the tailored PDF, and what parsing found."""
+    if not ats:
+        return ""
+    chips = lambda items, kind: " ".join(  # noqa: E731
+        f'<span class="pill {kind}" title="{esc(i["importance"])}'
+        f'{" · found as " + esc(i["as"]) if i.get("as") and i["as"].lower() != i["term"].lower() else ""}">{esc(i["term"])}'
+        f'{" ★" if i["importance"] == "required" else ""}</span>' for i in items) or '<span class=muted>None</span>'
+    before, after = ats["before"]["score"], ats["after"]["score"]
+    change = after - before
+    absent = ats["absent"]
+    parse = "".join(f'<li class="{"good" if c["ok"] else "bad"}">{"✓" if c["ok"] else "✗"} {esc(c["check"])}'
+                    f'{" <span class=muted>" + esc(c["detail"]) + "</span>" if c["detail"] and not c["ok"] else ""}</li>'
+                    for c in ats["parse"])
+    dropped = ('<p><b>Cut by tailoring</b> <span class=muted>(in your master resume, not in this one: worth '
+               'keeping if there\'s room)</span><br>' + chips([{"term": t, "importance": next(
+                   (k["importance"] for k in ats["keywords"] if k["term"] == t), "preferred")} for t in ats["dropped"]], "warn")
+               + "</p>") if ats["dropped"] else ""
+    return (f'<div class=card id=ats><h2>ATS keyword match: {before} → {after}'
+            f'{f" <span class=muted>(+{change})</span>" if change > 0 else ""}</h2>'
+            '<p class=muted>The share of the posting\'s keywords your resume shows, required ones (★) counting '
+            'three times. '
+            + ('"After" is read from the tailored PDF, the way an applicant tracking system reads it. '
+               if ats["from_pdf"] else '"After" is the tailored resume\'s text (there was no PDF to read). ')
+            + 'Recruiters search applicants by these words; no ATS rejects on a number like this, so treat it as '
+            'a guide.</p>'
+            f'<p><b>Matched</b><br>{chips(ats["after"]["matched"], "ok")}</p>{dropped}'
+            f'<p><b>Missing from your resume</b> <span class=muted>(add one to your master resume only if you '
+            f'really have it; tailoring never adds it for you)</span><br>{chips(absent, "bad")}</p>'
+            f'<p style="margin-bottom:4px"><b>Parsing checks</b></p><ul style="margin-top:0;list-style:none;padding-left:0">'
+            f'{parse}</ul></div>')
 
 
 def description_card(job: dict, packet: dict | None = None, open_: bool = False) -> str:
@@ -1262,6 +1546,13 @@ def decision_bar(job: dict, packet: dict, advice: dict | None, blockers: int, ne
     band = "b-high" if fit["score"] >= 80 else "b-mid" if fit["score"] >= 60 else "b-low"
     tiles.append(tile("#t-fit", "Fit", f'<span class="score {band}">{fit["score"]}</span>',
                       f'{met} of {len(fit.get("requirements", []))} requirements met'))
+    ats = packet.get("ats")
+    if ats:
+        after = ats["after"]["score"]
+        band = "b-high" if after >= 75 else "b-mid" if after >= 50 else "b-low"
+        tiles.append(tile("#ats", "ATS keyword match",
+                          f'<span class=muted>{ats["before"]["score"]} →</span> <span class="score {band}">{after}</span>',
+                          f'{len(ats["after"]["matched"])} of {len(ats["keywords"])} keywords, before → after tailoring'))
     if job["status"] == "submitted":
         state = ("Applied", f'{(job["submitted_at"] or "")[:10]} · {job["outcome"] or "applied"}', "ok")
     elif needs:
@@ -1271,7 +1562,7 @@ def decision_bar(job: dict, packet: dict, advice: dict | None, blockers: int, ne
     elif job["status"] == "approved":
         state = ("Approved", "Ready to submit.", "ok")
     elif job["status"] in ("prepared", "needs_you"):
-        state = ("Ready to approve", "Every required answer is filled.", "ok")
+        state = ("Ready to submit", "Every required answer is filled.", "ok")
     else:
         state = (say(job["status"]), job["reason"] or "", "")
     tiles.append(tile("#t-application", "Application", state[0], state[1], state[2]))
@@ -1296,13 +1587,460 @@ def prepare_button(app: Dashboard, job: dict, primary: bool = False) -> str:
         "<button", '<button title="No coded filler for this site: a browser agent fills the form"', 1)
 
 
+# Why a job is waiting on you or didn't go ahead, in a few words, from its status and reason.
+# (pattern, group, what to do); the first that matches wins.
+WAITING_KINDS = [
+    (r"^Apply yourself|CAPTCHA at submit", "Apply yourself (CAPTCHA)",
+     "Open Apply yourself on the job: open the form, copy and paste the letter and answers, upload the resume."),
+    (r"captcha|human.?(check|verification)|slide right|are you a robot", "CAPTCHA (older run)",
+     "Prepare again: Job Agent now stops at a CAPTCHA and makes everything for you to apply yourself."),
+    (r"verification code|one.?time|\botp\b|code (was )?sent", "Verification code (OTP)",
+     "Prepare again with your email open: type the code on Today when it asks."),
+    (r"needs an account|create one|sign.?in|log.?in|password", "Account or sign-in needed",
+     "Prepare again and reply yes to let it create the account (the password is stored for you)."),
+    (r"browser has been closed|TargetClosed|worker stopped", "Interrupted",
+     "Nothing's wrong with the job: prepare it again."),
+]
+STOPPED_KINDS = [
+    (r"^Local pre-check", "Set aside by the local pre-check", "Prepare anyway runs Claude's full fit check."),
+    (r"below your threshold", "Low fit (Claude's check)", "Open one to see why; Prepare anyway if you disagree."),
+    (r"sponsor|citizen|clearance|authoriz", "Work authorization or clearance", "Only if the posting is wrong about it."),
+    (r"429|too many requests", "Site busy (asked to slow down)", "Retry later: it usually works on a second try."),
+    (r"403|forbidden|turns away automated", "Site blocked automated reading", "Apply on the site yourself, or retry later."),
+    (r"not found|returns 410|closed|no longer", "Posting closed", "Nothing to do."),
+    (r"couldn't read|never mentions|couldn't find this job", "Couldn't read the posting", "Open the posting: it may have moved."),
+    (r"name_not_resolved|timeout|timed out|net::", "Site didn't load", "Retry later."),
+    (r"filter|season|location|degree|senior|excluded|company limit|per-company", "Your filters or limits", "Change Search to include them."),
+]
+
+
+def kind_of(job: dict) -> tuple[str, str]:
+    """(group, what to do) for a job waiting on you or set aside."""
+    reason, status = job["reason"] or "", job["status"]
+    if status == "rejected":
+        return "You dropped it", "Move back to New to reconsider."
+    if status == "skipped":
+        return "Not interested", "Move back to New to reconsider."
+    if status == "closed":
+        return "Posting closed", "Nothing to do."
+    table = WAITING_KINDS if status == "needs_you" else STOPPED_KINDS
+    for pattern, group, todo in table:
+        if re.search(pattern, reason, re.I):
+            return group, todo
+    if status == "needs_you":
+        return ("Questions to answer", "Answer them on the job page.") if "question" in reason.lower() else (
+            "Other", "Open it to see what it asked.")
+    return ("Something went wrong" if status == "failed" else "Other"), "Open it to see the details."
+
+
+def what_happened(app: Dashboard, job: dict, packet: dict | None = None) -> tuple[str, str]:
+    """(tone, sentence): what happened to this application, in plain words: whether its form is
+    filled, whether it was submitted, or why it stopped. tone: ok, todo, bad, quiet."""
+    from . import systems
+
+    status, reason = job["status"], job["reason"] or ""
+    if packet is None and status in ("prepared", "approved", "needs_you", "submitting", "submitted"):
+        packet = packets.load(job)
+    site = {"greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby", "workday": "Workday"}.get(
+        job["ats"] or "", "the company's site")
+    if status == "submitted":
+        when = (job["submitted_at"] or "")[:16].replace("T", " ")
+        shot = ((packet or {}).get("submission") or {}).get("screenshot")
+        via = "by you, outside the app" if job.get("applied_via") == "you" else f"on {site}"
+        return "ok", (f"Submitted {via}" + (f" on {when} UTC" if when else "")
+                      + (f' · <a target=_blank href="/file?path={esc(shot)}">confirmation screenshot</a>' if shot else "") + ".")
+    if status == "submitting":
+        return "todo", f"Submitting on {site} now: watch Job Agent's Chrome window."
+    if status == "approved":
+        return "todo", "Approved, not submitted yet: open the final check and press Submit."
+    if status in ("prepared", "needs_you") and packet and packet.get("apply_yourself"):
+        docs = packet.get("documents") or {}
+        made = ["tailored resume"] + (["cover letter"] if docs.get("cover_letter") else [])
+        return "todo", (f"{esc(packet['apply_yourself'])} Made for you to apply yourself: {' and '.join(made)} ready, "
+                        f'<a href="/job/{job["id"]}/apply">copy and paste →</a>. Not submitted.')
+    if status in ("prepared", "needs_you") and packet:
+        docs = packet.get("documents") or {}
+        made = ["tailored resume"] + (["cover letter"] if docs.get("cover_letter") else [])
+        filled = sum(1 for a in packet["answers"] if a.get("value") not in (None, "", []))
+        missing = len(packets.missing(packet))
+        where = (f"Form filled on {site} up to the final Submit button" if packet.get("recording") else
+                 f"Application filled in for {site} ({filled} answers)")
+        if status == "needs_you":
+            group, todo = kind_of(job)
+            return "todo", f"{where}, then stopped: {group.lower()}. {todo} Not submitted."
+        if missing:
+            return "todo", f"{where}; {missing} question(s) need your answer. Not submitted."
+        return "ok", f"Ready for your review: {' and '.join(made)} made, {where.lower()}. Not submitted."
+    if status == "needs_you":
+        group, todo = kind_of(job)
+        return "todo", f"Stopped before the form was filled: {group.lower()}. {todo}"
+    if status == "preparing":
+        state = prepare_progress(app, job["id"]) or {}
+        return "quiet", "Being prepared now" + (f": {state['current']['name'].lower()}…" if state.get("current") else ".")
+    if status == "filtered_out":
+        return "quiet", f"Set aside, nothing filled in: {reason or 'your filters'}"
+    if status == "failed":
+        group, todo = kind_of(job)
+        return "bad", f"Couldn't finish ({group.lower()}): nothing submitted. {todo}"
+    if status == "closed":
+        return "quiet", "The posting closed: nothing to do."
+    if status in ("rejected", "skipped"):
+        return "quiet", "You dropped it: nothing submitted."
+    return "quiet", reason or "Not prepared yet."
+
+
+def results_card(app: Dashboard, limit: int = 14) -> str:
+    """The latest applications that moved, each with what came of it."""
+    rows = [dict(r) for r in app.tracker.db.execute(
+        "SELECT * FROM jobs WHERE status NOT IN ('found') AND updated_at >= datetime('now', '-3 days') "
+        "ORDER BY updated_at DESC LIMIT ?", (limit,))]
+    if not rows:
+        return ""
+    items = []
+    for job in rows:
+        tone, said = what_happened(app, job)
+        pay = salary.short(json.loads(job["details"] or "{}").get("salary"))
+        items.append(f'<li class="res {tone}"><div><a href="/job/{job["id"]}"><b>{esc(job["title"][:80])}</b></a> '
+                     f'<span class=muted>· {esc(job["company"])}{f" · {esc(pay)}" if pay else ""}</span></div>'
+                     f'<div class=said>{said}</div></li>')
+    return (f'<div class="card results"><div class=row style="justify-content:space-between"><h2 style="margin:0">'
+            f'Latest results</h2><a href="/status">everything, by status →</a></div><ul class=plain>{"".join(items)}</ul></div>')
+
+
+def page_status(app: Dashboard, flash: str) -> bytes:
+    """Every job you've started, by where it is: in progress, waiting on you (and for what),
+    ready to review, approved, applied, and what didn't go ahead and why."""
+    from collections import defaultdict
+
+    t = app.tracker
+    db = t.db
+    queued = db.execute("SELECT COUNT(*) FROM tasks WHERE kind IN ('prepare','link') AND status = 'queued'").fetchone()[0]
+    held = db.execute(f"SELECT COUNT(*) FROM tasks WHERE status = 'stopped' AND result LIKE '{HELD}%'").fetchone()[0]
+    preparing = t.with_status("preparing")
+    waiting = t.with_status("needs_you")
+    ready, blanks = [], []
+    for job in t.with_status("prepared"):
+        packet = packets.load(job)
+        (blanks if packet and packets.missing(packet) else ready).append(job)
+    approved = t.with_status("approved", "submitting")
+    applied = t.with_status("submitted")
+    stopped = [j for j in t.with_status("failed", "closed", "rejected") if j["reason"] or j["status"] != "failed"]
+    stopped += [j for j in t.with_status("filtered_out") if (j["fit_score"] is not None or (j["reason"] or "").startswith("Local"))]
+
+    def link(job, extra=""):
+        pay = salary.short(json.loads(job["details"] or "{}").get("salary"))
+        tone, said = what_happened(app, job)
+        return (f'<li class="res {tone}"><a href="/job/{job["id"]}">{esc(job["title"][:70])}</a> <span class=muted>· {esc(job["company"])}'
+                f'{f" · {esc(pay)}" if pay else ""}</span><div class=said>{said}</div></li>')
+
+    def column(title, count, tone, body, href=""):
+        more = f'<a href="{href}">open →</a>' if href else ""
+        return (f'<div class="card lane {tone}"><div class=row style="justify-content:space-between"><h2>{title}</h2>'
+                f'<span class=count>{count}</span></div>{body}<div class=more>{more}</div></div>')
+
+    def grouped(jobs, retry=False):
+        groups = defaultdict(list)
+        for job in jobs:
+            groups[kind_of(job)].append(job)
+        out = []
+        for (group, todo), items in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+            items.sort(key=lambda j: -(j["fit_score"] or 0))
+            again = ""
+            if retry and group in ("Site busy (asked to slow down)", "Site didn't load", "Interrupted"):
+                again = form(app, "/retry-group", f"Retry {len(items)}", {"ids": ",".join(str(j["id"]) for j in items)})
+            out.append(f'<details class=group><summary><b>{esc(group)}</b> <span class=count>{len(items)}</span>'
+                       f'<span class=muted> · {esc(todo)}</span></summary>{again}<ul class=plain>'
+                       + "".join(link(j) for j in items[:60])
+                       + (f'<li class=muted>…and {len(items) - 60} more</li>' if len(items) > 60 else "") + "</ul></details>")
+        return "".join(out) or '<p class=muted>None.</p>'
+
+    def listed(jobs, n=6):
+        jobs = sorted(jobs, key=lambda j: -(j["fit_score"] or 0))
+        return ('<ul class=plain>' + "".join(link(j, f' · fit {j["fit_score"]}' if j["fit_score"] else "") for j in jobs[:n])
+                + (f'<li class=muted>…and {len(jobs) - n} more</li>' if len(jobs) > n else "") + "</ul>") if jobs else '<p class=muted>None.</p>'
+
+    flow = (f'<div class=flow><span><b>{len(preparing) + queued}</b> being prepared</span>→'
+            f'<span><b>{len(waiting) + len(blanks)}</b> waiting on you</span>→<span><b>{len(ready)}</b> ready to review</span>→'
+            f'<span><b>{len(approved)}</b> approved</span>→<span><b>{len(applied)}</b> applied</span></div>')
+    progress = (f'<p class=muted>{len(preparing)} preparing now, {queued} queued'
+                + (f', {held} on hold (<a href="/">resume on Today</a>)' if held else "") + ".</p>")
+    body = f"""<div class=pagehead><h1>Status</h1><p class=muted>Every job you've started, by where it is.</p></div>
+    {flow}
+    <div class=lanes>
+    {column("Being prepared", len(preparing) + queued, "", progress + listed(preparing))}
+    {column("Waiting on you", len(waiting) + len(blanks), "todo",
+            (f'<details class=group open><summary><b>Questions to answer</b> <span class=count>{len(blanks)}</span>'
+             f'<span class=muted> · answer on the job page, or set your school dates once on the queue</span></summary>'
+             f'{listed(blanks, 8)}</details>' if blanks else "") + grouped(waiting), "/queue?show=answer")}
+    {column("Ready to submit", len(ready), "ok", '<p class=muted>Open each, read it, press Submit.</p>' + listed(ready, 8), "/queue?show=ready")}
+    {column("Submitting", len(approved), "ok", listed(approved, 8), "/queue?show=approved")}
+    {column("Applied", len(applied), "", listed(applied, 8), "/applications")}
+    </div>
+    <div class="card lane stopped"><div class=row style="justify-content:space-between"><h2>Didn't go ahead</h2>
+    <span class=count>{len(stopped)}</span></div><p class=muted style="margin-top:0">Grouped by why. Open a group
+    for the jobs and their reasons.</p>{grouped(stopped, retry=True)}</div>"""
+    return layout(app, "/status", body, flash, refresh=bool(preparing))
+
+
+STEPS = ("Answer the questions", "Review and approve", "Final check and submit")
+
+
+def steps_line(at: int, done: bool = False) -> str:
+    """Where this application is: 1 Answer · 2 Review · 3 Submit."""
+    parts = []
+    for i, name in enumerate(STEPS, 1):
+        state = "done" if i < at or done else "now" if i == at else ""
+        parts.append(f'<span class="step {state}"><b>{"✓" if state == "done" else i}</b> {name}</span>')
+    return f'<div class=steps>{"".join(parts)}</div>'
+
+
+def change_box(app: Dashboard, job: dict) -> str:
+    """Tell the model what to change; it rewrites the resume and letter with your note."""
+    return (f'<details class=changes><summary>Request changes</summary>'
+            f'<form method=post action="/revise"><input type=hidden name=token value="{app.token}">'
+            f'<input type=hidden name=job_id value="{job["id"]}"><textarea name=note rows=3 required '
+            'placeholder="e.g. Lead with the YOLO pothole project, cut the hackathon line, make the letter warmer and '
+            'shorter, mention the NYC location."></textarea><div class=row style="margin-top:8px">'
+            '<button class=primary>Make these changes</button><span class=muted>Claude rewrites the resume and cover '
+            'letter with your note (a few minutes). Your own edits to answers are kept. You review it again '
+            'after.</span></div></form></details>')
+
+
+def next_step(app: Dashboard, job: dict, packet: dict, problems: list, warn: list) -> str:
+    """One clear thing to do next, with what each button does said beside it."""
+    status, jid = job["status"], job["id"]
+    if status == "submitted":
+        return steps_line(3, done=True)
+    if status == "submitting":
+        return steps_line(3) + '<div class="card nextstep"><b>Submitting now.</b> <span class=muted>Watch the Chrome window.</span></div>'
+    if status == "needs_you" and not problems:
+        return (steps_line(2) + f'<div class="card nextstep"><h2>Waiting for you</h2><p>{esc(job["reason"] or "")}</p>'
+                '<div class=row>' + form(app, "/resolve", "It's fine now: back to review", {"job_id": jid, "outcome": "prepared"}, True)
+                + form(app, "/resolve", "It went through", {"job_id": jid, "outcome": "submitted"})
+                + form(app, "/resolve", "Give up on it", {"job_id": jid, "outcome": "failed"}) + "</div></div>")
+    if status not in ("prepared", "approved", "needs_you"):
+        return ""
+    if problems:
+        return (steps_line(1) + f'<div class="card nextstep"><h2>Step 1: answer {len(problems)} question(s)</h2>'
+                '<p class=muted style="margin-top:0">Fill them in the Application tab below and press Save changes. '
+                'Or let Claude draft them from your profile and resume; you check them after.</p><div class=row>'
+                + form(app, "/draft", "Draft them with Claude", {"job_id": jid}, True) + '<a class=button href="#t-application">Answer them myself</a>'
+                + "</div>" + change_box(app, job) + "</div>")
+    if status == "approved":
+        return (steps_line(3) + '<div class="card nextstep"><h2>Step 3: final check, then submit</h2>'
+                '<p class=muted style="margin-top:0">You approved this version. See exactly what will be sent (resume, '
+                'cover letter, every answer) and submit from there.</p><div class=row>'
+                f'<a class="button primary" href="/job/{jid}/final">Open the final check</a>'
+                + form(app, "/unapprove", "Back to editing", {"job_id": jid}) + "</div>" + change_box(app, job) + "</div>")
+    blocked = " ".join(w for w in warn)
+    return (steps_line(2) + '<div class="card nextstep"><h2>Step 2: review, then approve</h2>'
+            '<p class=muted style="margin-top:0">Read the resume and cover letter (buttons below) and the answers. '
+            'Change anything by hand, or ask Claude to. <b>Approve</b> locks this exact version; nothing is sent until '
+            'you press Submit on the final check.</p><div class=row>'
+            + (form(app, "/approve", "Approve this version", {"ids": jid}, True) if not blocked else
+               '<span class=warn>Fix what\'s flagged above before approving.</span>')
+            + "</div>" + change_box(app, job) + "</div>")
+
+
+def profile_answers(profile: dict, job: dict) -> list[tuple[str, str]]:
+    """What most forms ask, from your profile, for a form Job Agent never saw (a CAPTCHA stopped it)."""
+    contact, auth, eeo = profile.get("contact", {}), profile.get("work_authorization", {}), profile.get("eeo", {})
+    school = (profile.get("education") or [{}])[0]
+    first, _, last = (contact.get("name") or "").partition(" ")
+    yes = lambda v: "Yes" if v is True else "No" if v is False else (v or "")  # noqa: E731
+    rows = [("First name", contact.get("first_name") or first), ("Last name", contact.get("last_name") or last),
+            ("Email", contact.get("email")), ("Phone", contact.get("phone")), ("Current location", contact.get("location")),
+            ("LinkedIn", contact.get("linkedin")), ("Website", contact.get("website")), ("GitHub", contact.get("github")),
+            ("School", school.get("school")), ("Degree", " ".join(x for x in (school.get("degree"), school.get("major")) if x)),
+            ("Graduation", school.get("graduation")),
+            ("Authorized to work in the US", yes(auth.get("authorized_in_us"))),
+            ("Need sponsorship now or in the future", yes(auth.get("requires_sponsorship_future"))),
+            ("How did you hear about this job", f'{job["company"]} careers page'),
+            ("Gender", eeo.get("gender")), ("Race / ethnicity", eeo.get("race_ethnicity")),
+            ("Hispanic or Latino", eeo.get("hispanic_latino")), ("Veteran", eeo.get("veteran_status")),
+            ("Disability", eeo.get("disability_status"))]
+    return [(k, str(v)) for k, v in rows if v not in (None, "")]
+
+
+def page_apply_yourself(app: Dashboard, job_id: int, flash: str) -> bytes:
+    """Everything to apply by hand, each piece one click from your clipboard: for a site with a CAPTCHA
+    (Job Agent never solves or waits on one) or any you'd rather do yourself."""
+    job = app.tracker.get(job_id)
+    packet = packets.load(job) if job else None
+    if not job or not packet:
+        return layout(app, "/status", "<h1>Nothing made for this job yet</h1>")
+    if job["status"] == "submitted":
+        return layout(app, "/applications", f'<h1>{esc(job["title"])}</h1><div class="flash ok">Already submitted.</div>')
+    docs = packet.get("documents") or {}
+    resume, letter = docs.get("resume") or {}, docs.get("cover_letter") or {}
+    copy = lambda value: f'<button class="copy small" data-v="{esc(value)}">Copy</button>'  # noqa: E731
+    shown = labeler(packet["answers"], config.load_profile())
+    letter_box = lambda a: answers.is_cover_letter(a) or re.search(r"cover.?letter", f'{a["key"]} {a["label"]}', re.I)  # noqa: E731
+    typed = next((str(a["value"]) for a in packet["answers"] if letter_box(a) and isinstance(a.get("value"), str)
+                  and len(a["value"]) > 200), "")
+    rows = [(shown(a), ", ".join(a["value"]) if isinstance(a["value"], list) else str(a["value"]))
+            for a in packet["answers"] if a.get("kind") != "file" and not letter_box(a)
+            and a.get("value") not in (None, "", [], "-", "—", "N/A")]
+    from_form = bool(rows)
+    if not rows:
+        rows = profile_answers(config.load_profile(), job)
+    table = "".join(f'<tr><td>{esc(k)}</td><td class=val>{esc(v)}</td><td>{copy(v)}</td></tr>' for k, v in rows)
+    text = (Path(letter["markdown"]).read_text(encoding="utf-8") if letter.get("markdown") and Path(letter["markdown"]).exists()
+            else typed)
+    why = packet.get("apply_yourself")
+    apply_url = (packet.get("job") or {}).get("apply_url") or job["url"]
+    pay = salary.short(json.loads(job["details"] or "{}").get("salary"))
+    letter_card = (f'<div class=card><div class=row style="justify-content:space-between"><h2 style="margin:0">2. Cover letter</h2>'
+                   f'<span><button class="copy primary" data-from="letter-text">Copy the letter</button> '
+                   + (f'<a class="button small" target=_blank href="/file?path={esc(letter["pdf"])}">PDF ↗</a>' if letter.get("pdf") else "")
+                   + '</span></div>'
+                   f'<textarea id=letter-text readonly rows=14 style="width:100%;margin-top:10px">{esc(text)}</textarea>'
+                   f'<p class=muted>Paste it into the letter box, or upload the PDF where the form asks for a file.</p></div>'
+                   if text else '<div class=card><h2>2. Cover letter</h2><p class=muted>None was made for this job '
+                   '(the form had no place for one). Leave it out, or ask on the job page for one.</p></div>')
+    body = f"""<p class=muted><a href="/job/{job_id}">← back to the application</a></p>
+    <h1>Apply yourself: {esc(job["title"])}</h1>
+    <p class=muted>{esc(job["company"])} · {esc(job["location"] or "")}{f" · <b>{esc(pay)}</b>" if pay else ""}</p>
+    {f'<div class="outcome todo"><b>Why you:</b> {esc(why)} Everything is ready below: copy, paste, submit.</div>' if why else ""}
+    <div class=card><div class=row style="justify-content:space-between"><h2 style="margin:0">1. Open the application and upload your resume</h2>
+    <span><a class="button primary" target=_blank rel=noopener href="{esc(apply_url)}">Open the application ↗</a>
+    {f'<a class="button" download href="/file?path={esc(resume["pdf"])}">Download resume PDF</a>' if resume.get("pdf") else ""}</span></div>
+    {f'<p class=muted>File: <code>{esc(resume["pdf"])}</code> <button class="copy small" data-v="{esc(resume["pdf"])}">Copy path</button> (paste it in the file picker with ⌘⇧G)</p>' if resume.get("pdf") else ""}</div>
+    {letter_card}
+    <div class=card><h2>3. Answers</h2><p class=muted>{"The answers drafted for this form." if from_form else
+        "Job Agent couldn't see this form, so these are the answers most forms ask, from your profile. Anything else: write it there, or ask the assistant."}</p>
+    <table class="compact copytable">{table}</table></div>
+    <div class="actionbar final"><span class=muted>Submitted it?</span> {form(app, "/mark-applied", "I applied to this", {"job_id": job_id}, True)}</div>
+    <script src="/copy.js"></script>"""
+    return layout(app, "/status", body, flash, title=f"Apply yourself · {job['title']}")
+
+
+def page_final(app: Dashboard, job_id: int, flash: str) -> bytes:
+    """What will be sent, all of it, and the one Submit button."""
+    from . import systems
+
+    job = app.tracker.get(job_id)
+    packet = packets.load(job) if job else None
+    if not job or not packet:
+        return layout(app, "/queue", "<h1>No application to check</h1>")
+    if job["status"] != "approved":
+        return layout(app, "/queue", f'<h1>{esc(job["title"])}</h1><div class="flash warn">This application is '
+                      f'{esc(say(job["status"]))}, not approved: <a href="/job/{job_id}">open it</a> to approve it first.</div>')
+    docs = packet.get("documents") or {}
+    frames = "".join(
+        f'<div class="card doc"><div class=row style="justify-content:space-between"><h2 style="margin:0">'
+        f'{"Resume" if kind == "resume" else "Cover letter"}</h2><a target=_blank href="/file?path={esc(d["pdf"])}">'
+        f'open full size ↗</a></div><iframe src="/file?path={esc(d["pdf"])}#view=FitH" title="{kind}"></iframe></div>'
+        for kind, d in docs.items() if d and d.get("pdf"))
+    shown = labeler(packet["answers"], config.load_profile())
+    rows = "".join(
+        f'<tr><td>{esc(shown(a))}{" *" if a["required"] else ""}</td><td>{esc(", ".join(a["value"]) if isinstance(a["value"], list) else a["value"] if a["value"] not in (None, "") else "—")}</td></tr>'
+        for a in packet["answers"] if a.get("kind") != "file" and not answers.is_cover_letter(a))
+    auto = (job["ats"] in systems.SUPPORTED or bool(packet.get("recording"))) and not packet.get("apply_yourself")
+    how = ("Job Agent opens the form in its Chrome window, fills it with exactly these answers and files, and "
+           "presses Submit. Keep the window open; it takes a minute or two." if auto else
+           "This site isn't one Job Agent can submit to: open the posting and apply with these files and answers.")
+    pay = salary.short(json.loads(job["details"] or "{}").get("salary"))
+    body = f"""<p class=muted><a href="/job/{job_id}">← back to the application</a></p>
+    <h1>Final check: {esc(job["title"])}</h1>
+    <p class=muted>{esc(job["company"])} · {esc(job["location"] or "")}{f" · <b>{esc(pay)}</b>" if pay else ""} ·
+    <a href="{esc(job["url"])}" target=_blank rel=noopener>the posting ↗</a></p>
+    {steps_line(3)}
+    <div class=docs>{frames or '<div class=card>No documents.</div>'}</div>
+    <div class=card><h2>Every answer that will be sent</h2><table class=compact>{rows}</table></div>
+    <div class="actionbar final">{form(app, "/submit", "Submit this application", {"ids": job_id}, True) if auto else
+        f'<a class="button primary" href="/job/{job_id}/apply">Apply yourself: copy and paste →</a>'}
+    {f'<a class="button" href="/job/{job_id}/apply">Or apply yourself</a>' if auto else ""}
+    {form(app, "/unapprove", "Something's wrong: back to editing", {"job_id": job_id})}
+    <span class=muted>{how}</span></div>"""
+    return layout(app, "/queue", body, flash, title=f"Final check · {job['title']}")
+
+
+def page_review(app: Dashboard, job_id: int, flash: str) -> bytes:
+    """One application, one decision: the documents and answers exactly as they'll be sent, the
+    people to write to with their messages, and one bar: Submit, Request changes, Apply yourself,
+    or Don't apply. Submitting is the approval: you've just read everything it will send."""
+    from . import systems
+
+    job = app.tracker.get(job_id)
+    packet = packets.load(job)
+    docs = packet.get("documents") or {}
+    missing = packets.missing(packet)
+    yourself = packet.get("apply_yourself")
+    auto = (job["ats"] in systems.SUPPORTED or bool(packet.get("recording"))) and not yourself
+    profile = config.load_profile()
+    shown = labeler(packet["answers"], profile)
+    pay = salary.short(json.loads(job["details"] or "{}").get("salary"))
+    tone, said = what_happened(app, job, packet)
+    fit = (packet.get("fit") or {}).get("score")
+    ats = ((packet.get("ats") or {}).get("after") or {}).get("score")
+    pile = first_read.PILES.get((packet.get("first_read") or {}).get("pile"), "")
+    chips = " ".join(x for x in (
+        f'<span class=chip>Fit <b>{fit}</b></span>' if fit is not None else "",
+        f'<span class=chip>ATS <b>{ats}</b></span>' if ats is not None else "",
+        f'<span class=chip>First read: <b>{esc(pile)}</b></span>' if pile else "",
+        f'<a class=chip href="/job/{job_id}?details=1">Why: fit and research →</a>',
+        f'<a class=chip href="/job/{job_id}/trace">How it was made →</a>'))
+    hidden = f'<input type=hidden name=token value="{app.token}"><input type=hidden name=job_id value="{job_id}">'
+    questions = ""
+    if missing:
+        questions = (f'<div class="card needs"><h2>Answer {len(missing)} question(s) first</h2>'
+                     f'<form method=post action="/edit-all">{hidden}<table class=compact>'
+                     + "".join(f'<tr><td>{esc(shown(a))}{" *" if a["required"] else ""}'
+                               + (f'<div class=muted>{esc(a["note"])}</div>' if a.get("note") else "") + '</td>'
+                               f'<td>{answer_input(a, True)}</td></tr>' for a in missing)
+                     + '</table><button class=primary>Save answers</button></form></div>')
+    frames = "".join(
+        f'<div class="card doc"><div class=row style="justify-content:space-between"><h2 style="margin:0">'
+        f'{"Resume" if kind == "resume" else "Cover letter"}</h2><a target=_blank href="/file?path={esc(d["pdf"])}">'
+        f'open full size ↗</a></div><iframe src="/file?path={esc(d["pdf"])}#view=FitH" title="{kind}"></iframe></div>'
+        for kind, d in docs.items() if d and d.get("pdf"))
+    listed = [a for a in packet["answers"] if a.get("kind") != "file" and not answers.is_cover_letter(a)]
+    answer_rows = "".join(f'<tr><td>{esc(shown(a))}{" *" if a["required"] else ""}</td><td>{answer_input(a, True)}</td></tr>'
+                          for a in listed)
+    when = (profile.get("preferences") or {}).get("people_when", "prepared")
+    contacts = (people_card(app, job, packet) if (packet.get("people") or {}).get("people") or when != "approved" else
+                '<div class=card id=people><h2>People to contact</h2><p class=muted>Found after you submit: each '
+                'with a LinkedIn note and an email written for them, ready to copy or open in Gmail.</p></div>')
+    if job["status"] in ("approved", "submitting"):
+        decide = f'<span class=muted>Submitting: watch Job Agent\'s Chrome window. This page updates.</span>'
+    elif missing:
+        decide = f'<button class=primary disabled>Submit application</button><span class=muted>Answer the {len(missing)} question(s) above first.</span>'
+    elif auto:
+        decide = (form(app, "/send", "Submit application", {"job_id": job_id}, True)
+                  + '<span class=muted>Sends exactly this resume, letter and these answers.</span>')
+    else:
+        decide = f'<a class="button primary" href="/job/{job_id}/apply">Apply yourself: copy and paste →</a>'
+    bar = (f'<div class="actionbar decide">{decide}'
+           f'<details class=changes><summary>Request changes</summary><form method=post action="/revise">{hidden}'
+           '<textarea name=note rows=3 required placeholder="e.g. Lead with the YOLO project, make the letter shorter, '
+           'mention NYC."></textarea><button class=primary>Make these changes</button> <span class=muted>Claude '
+           'redoes the resume, letter and answers with your note; you review it again.</span></form></details>'
+           + (f'<a class=button href="/job/{job_id}/apply">Apply yourself</a>' if auto else "")
+           + form(app, "/reject", "Don't apply", {"job_id": job_id}) + '</div>')
+    body = f"""<p class=muted><a href="/queue">← To review</a></p>
+    <h1>{esc(job["title"])}</h1>
+    <p class=muted>{esc(job["company"])} · {esc(job["location"] or "")}{f" · <b>{esc(pay)}</b>" if pay else ""} ·
+    <a href="{esc(job["url"])}" target=_blank rel=noopener>the posting ↗</a></p>
+    <div class="outcome {tone}">{said}</div>
+    <div class=row style="gap:8px;margin-bottom:14px;justify-content:flex-start">{chips}</div>
+    {questions}
+    <div class=docs>{frames or '<div class=card>No documents yet.</div>'}</div>
+    <details class=card><summary><b>All {len(listed)} answers that will be sent</b> <span class=muted>· edit any, then Save</span></summary>
+    <form method=post action="/edit-all">{hidden}<table class=compact>{answer_rows}</table><button>Save changes</button></form></details>
+    {contacts}
+    {bar}<script src="/copy.js"></script>"""
+    return layout(app, "/queue", body, flash, title=f"{job['title']} at {job['company']}")
+
+
 def page_job(app: Dashboard, job_id: int, flash: str) -> bytes:
     job = app.tracker.get(job_id)
     if job is None:
         return layout(app, "/queue", "<h1>No such job</h1>")
     packet = packets.load(job)
     where = " · ".join(esc(part) for part in (job["company"], job["location"]) if part)
-    head = (f'<h1>{esc(job["title"])}</h1><p class=muted>{where} · '
+    pay = pay_tag(job, long=True)
+    head = (f'<h1>{esc(job["title"])}</h1><p class=muted>{where} · {pay}'
             f'<a href="{esc(job["url"])}" target=_blank rel=noopener>open the posting ↗</a> · '
             f'{pill(job["status"])} '
             # Said in full below for jobs that weren't prepared.
@@ -1327,8 +2065,9 @@ def page_job(app: Dashboard, job_id: int, flash: str) -> bytes:
         mark = (form(app, "/mark-applied", "I applied to this myself", {"job_id": job_id})
                 if job["status"] in ("found", "filtered_out", "closed", "skipped", "failed", "rejected") else "")
         advice = strategy.Advisor(app.tracker, app.settings).advise(job)
+        tone, said = what_happened(app, job)
         return layout(app, "/applications" if job["status"] == "submitted" else "/jobs",
-                      head + note + ("" if preparing else not_prepared_card(app, job)) + route_card(advice)
+                      head + f'<div class="outcome {tone}"><b>What happened:</b> {said}</div>' + note + ("" if preparing else not_prepared_card(app, job)) + route_card(advice)
                       + application_block(app, job) + (fit_card(fit, flags=True) if fit else "")
                       + description_card(job) + mark,
                       flash, refresh=preparing, title=f"{job['title']} at {job['company']}")
@@ -1391,14 +2130,9 @@ def page_job(app: Dashboard, job_id: int, flash: str) -> bytes:
         shot = f' <a target=_blank href="/file?path={esc(tail["screenshot"])}">screenshot</a>' if tail.get("screenshot") else ""
         proof = f'<div class=card><b>Submission</b><p>{esc(tail["result"].get("detail"))}{shot}</p></div>'
     buttons = []
-    if job["status"] == "prepared":
-        buttons.append(form(app, "/approve", "Approve", {"ids": job_id}, True))
-    if job["status"] == "approved":
-        buttons.append(form(app, "/submit", "Submit now", {"ids": job_id}, True))
     if job["status"] in ("prepared", "approved", "needs_you"):
-        buttons.append(form(app, "/reject", "Reject", {"job_id": job_id}))
-    if job["status"] in ("needs_you", "prepared") and packets.missing(packet):
-        buttons.append(form(app, "/draft", "Draft missing answers with the model", {"job_id": job_id}))
+        buttons.append(quiet(form(app, "/reject", "Don't apply", {"job_id": job_id}))
+                       .replace("<button", '<button title="Drop this application: nothing is sent, and it moves to Dropped"', 1))
     letter = next((a for a in packet["answers"] if answers.is_cover_letter(a)), None)
     if letter and not packet["documents"].get("cover_letter") and job["status"] in ("prepared", "approved", "needs_you"):
         buttons.append(form(app, "/letter", "Write a cover letter", {"job_id": job_id}))
@@ -1407,25 +2141,31 @@ def page_job(app: Dashboard, job_id: int, flash: str) -> bytes:
                                ("failed", "Mark failed")):
             buttons.append(form(app, "/resolve", label, {"job_id": job_id, "outcome": outcome}))
     if job["status"] in ("prepared", "approved", "needs_you", "rejected"):  # Applied outside the app.
+        if packet:
+            buttons.append(f'<a class="button" href="/job/{job_id}/apply">Apply yourself (copy and paste)</a>')
         buttons.append(form(app, "/mark-applied", "I applied to this myself", {"job_id": job_id}))
     if trace.runs(job_id):
         docs = f'<a class=button href="/job/{job_id}/trace">How this was made</a> ' + docs
     t = packet["tailoring"]
     advice = strategy.Advisor(app.tracker, app.settings).advise(job, packet)
-    tailoring = (f'<div class=card><h2>Tailoring the resume</h2><p><b>Matched:</b> {esc(joined(t["matched"]))}</p>'
+    tailoring = (f'<div class=card><details><summary><b>How the resume was tailored</b> <span class=muted>(what '
+                 f'matched, what was moved up, gaps: {len(t["gaps"])})</span></summary>'
+                 f'<p><b>Matched:</b> {esc(joined(t["matched"]))}</p>'
                  f'<p><b>Emphasized:</b> {esc(joined(t["emphasized"]))}</p>'
-                 f'<p><b>Gaps:</b> {esc(joined(t["gaps"]))}</p></div>')
+                 f'<p><b>Gaps:</b> {esc(joined(t["gaps"]))}</p></details></div>')
     listed = [p for p in (packet.get("people") or {}).get("people", []) if not p.get("removed")]
     panels = [
         ("review", "Review", route_card(advice) + first_read_card(app, job, packet)),
         ("application", "Application" + (f" · {len(problems)} need you" if problems else ""),
-         answers_card + tailoring + recorded),
+         answers_card + ats_card(packet.get("ats")) + tailoring + recorded),
         ("fit", "Fit and research", fit_card(fit, flags=True) + researched + description_card(job, packet)),
         ("people", "People" + (f" · {len(listed)}" if listed else ""), people_card(app, job, packet)),
     ]
-    body = f"""{head}{first_review_note(app, job)}
+    tone, said = what_happened(app, job, packet)
+    body = f"""{head}<div class="outcome {tone}"><b>What happened:</b> {said}</div>{first_review_note(app, job)}
     {"".join(f'<div class="flash bad">{w}</div>' for w in warn)}{needs}
     {decision_bar(job, packet, advice, len(warn), len(problems))}
+    {next_step(app, job, packet, problems, warn)}
     <div class="row" style="margin-bottom:16px">{" ".join(buttons)} {docs}</div>
     {proof}
     {application_block(app, job)}
@@ -1496,6 +2236,8 @@ def person_block(app: Dashboard, job: dict, person: dict, applied: bool) -> str:
         buttons.append(form(app, "/people/unsend", "Undo: I didn't send it", {"job_id": job_id, "person": pid}))
     elif email and message:
         buttons += send_buttons(app, job_id, pid)
+    if message.get("body") and not person.get("sent_at"):
+        buttons.append(f'<button type=button class=copy data-v="{esc(message["body"])}">Copy email</button>')
     if message.get("linkedin_note") and not person.get("replied_at"):
         buttons.append(f'<button type=button data-copy="note-{esc(pid)}">Copy LinkedIn note</button>')
         if person.get("linkedin"):
@@ -2185,6 +2927,10 @@ def handler_for(app: Dashboard):
                 chat, since = query.get("chat", ""), query.get("since", "0")
                 state = chat_poll(app, int(chat) if chat.isdigit() else None, int(since) if since.isdigit() else 0)
                 return self.send(json.dumps(state, default=str).encode(), ctype="application/json")
+            if url.path == "/status":
+                return self.send(page_status(app, flash))
+            if url.path == "/queue" and "show" in query:
+                return self.send(page_queue(app, flash, query["show"]))
             if url.path == "/queue":
                 return self.send(page_queue(app, flash))
             if url.path == "/jobs":
@@ -2213,9 +2959,17 @@ def handler_for(app: Dashboard):
             if parts[0] == "runs" and len(parts) == 2 and re.fullmatch(r"(explore|research|people)-\d+", parts[1]):
                 start = query.get("from", "0")
                 return self.send(page_run(app, parts[1], int(start) if start.isdigit() else 0))
+            if parts[0] == "job" and len(parts) == 3 and parts[1].isdigit() and parts[2] == "apply":
+                return self.send(page_apply_yourself(app, int(parts[1]), flash))
+            if parts[0] == "job" and len(parts) == 3 and parts[1].isdigit() and parts[2] == "final":
+                return self.send(page_final(app, int(parts[1]), flash))
             if parts[0] == "job" and len(parts) == 3 and parts[1].isdigit() and parts[2] == "trace":
                 return self.send(page_trace(app, int(parts[1]), query.get("run", "")))
             if parts[0] == "job" and len(parts) == 2 and parts[1].isdigit():
+                job = app.tracker.get(int(parts[1]))
+                if (job and not query.get("details") and job["status"] in ("prepared", "needs_you", "approved", "submitting")
+                        and packets.load(job)):
+                    return self.send(page_review(app, int(parts[1]), flash))
                 return self.send(page_job(app, int(parts[1]), flash))
             if url.path == "/file":
                 return self.send_file(query.get("path", ""))
@@ -2350,6 +3104,11 @@ def handler_for(app: Dashboard):
                 return ("Searching job sites (Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, "
                         "BambooHR, Jobvite, JazzHR, iCIMS) for your roles. Companies found are read on every "
                         "refresh from now on."), "/"
+            if path == "/salaries":
+                app.ensure_worker()
+                tracker.add_task("salaries", arg="150")
+                return ("Reading the pay range from your 150 best-ranked new postings (no Claude: just the "
+                        "posting pages). Salaries show on Ranked jobs as they come in."), "/"
             if path == "/refresh":
                 app.ensure_worker()
                 tracker.add_task("refresh")
@@ -2398,6 +3157,7 @@ def handler_for(app: Dashboard):
                     "resume_pages": 2 if one.get("resume_pages") == "2" else 1,
                     "people_kinds": [k for k in fields.get("people_kinds", []) if k in people.KINDS],
                     "people_per_job": int(one.get("people_per_job") or people.DEFAULT_PER_JOB),
+                    "people_when": "approved" if one.get("people_when") == "approved" else "prepared",
                     "cover_letter": one.get("cover_letter") if one.get("cover_letter") in ("always", "required", "never")
                     else None,
                 })
@@ -2484,11 +3244,38 @@ def handler_for(app: Dashboard):
             if path == "/letter":
                 app.ensure_worker()
                 tracker.add_task("letter", int(one["job_id"]))
-                return "Writing a cover letter. It appears here when ready; then approve again.", back
+                return "Writing a cover letter. It appears here when ready.", back
             if path == "/draft":
                 app.ensure_worker()
                 tracker.add_task("draft", int(one["job_id"]))
                 return "Drafting the missing answers. You'll review them before anything is sent.", back
+            if path == "/school-dates":
+                dates = []
+                for i in range(10):
+                    if f"sy{i}" not in one and f"ey{i}" not in one:
+                        break
+                    both = [" ".join(p for p in (one.get(f"{m}{i}", ""), one.get(f"{y}{i}", "").strip()) if p)
+                            for m, y in (("sm", "sy"), ("em", "ey"))]
+                    if any(d and not re.search(r"\b(19|20)\d{2}\b", d) for d in both):
+                        return "Each date needs a year (4 digits).", back
+                    dates.append(tuple(both))
+                filled, changed = actions.set_school_dates(tracker, dates)
+                return f"Saved your school dates. Filled {filled} answer(s) in {changed} application(s).", back
+            if path == "/fill-from-profile":
+                filled, changed = packets.fill_from_profile(tracker)
+                return (f"Filled {filled} answer(s) in {changed} application(s) from your profile." if filled else
+                        "Nothing new to fill: the blanks left aren't in your profile or saved answers."), back
+            if path in ("/resume-held", "/drop-held"):
+                rows = tracker.db.execute(f"SELECT id FROM tasks WHERE status = 'stopped' AND result LIKE '{HELD}%'").fetchall()
+                for row in rows:
+                    if path == "/resume-held":
+                        tracker.set_task(row["id"], status="queued", result="")
+                    else:
+                        tracker.set_task(row["id"], result="Stopped by you.")
+                if path == "/resume-held" and rows:
+                    app.ensure_worker()
+                return (f"Resumed {len(rows)} task(s)." if path == "/resume-held" else
+                        f"Discarded {len(rows)} held task(s). The jobs are still under New."), "/"
             if path == "/approve":
                 done, errors = 0, []
                 for job_id in ids:
@@ -2497,7 +3284,46 @@ def handler_for(app: Dashboard):
                         done += 1
                     except ValueError as error:
                         errors.append(f"#{job_id}: {error}")
-                return " ".join([f"Approved {done}."] + errors), back
+                if len(ids) == 1 and done and back.startswith("/job/"):
+                    return "Approved. This is exactly what will be sent: check it, then submit.", f"/job/{ids[0]}/final"
+                return " ".join([f"Approved {done}." + (" Submit each from its final check (Approved tab)." if done else "")]
+                                + errors), back
+            if path == "/retry-group":
+                app.ensure_worker()
+                count = 0
+                for job_id in ids:
+                    job = tracker.get(job_id)
+                    if job and job["status"] in ("failed", "needs_you", "filtered_out"):
+                        tracker.move(job_id, job["status"], "found", reason="Queued again from Status.")
+                        tracker.add_task("prepare", job_id)
+                        count += 1
+                return f"Queued {count} to prepare again.", "/status"
+            if path == "/unapprove":
+                job_id = int(one["job_id"])
+                tracker.move(job_id, "approved", "prepared", reason=None)
+                return "Back to editing: change what you need, then press Submit.", f"/job/{job_id}"
+            if path == "/send":
+                # Submit from the review page: you've read exactly what goes, so this approves and sends.
+                job_id = int(one["job_id"])
+                job = tracker.get(job_id)
+                if job["status"] == "needs_you":
+                    tracker.move(job_id, "needs_you", "prepared", reason=None)
+                if tracker.get(job_id)["status"] == "prepared":
+                    actions.approve(tracker, app.settings, job_id)
+                app.ensure_worker()
+                tracker.add_task("submit", job_id)
+                return ("Submitting: Job Agent fills the form in its Chrome window and presses Submit. "
+                        "This page shows the result."), f"/job/{job_id}"
+            if path == "/revise":
+                job_id = int(one["job_id"])
+                note = (one.get("note") or "").strip()[:2000]
+                if not note:
+                    return "Say what to change.", f"/job/{job_id}"
+                if tracker.get(job_id)["status"] == "approved":
+                    tracker.move(job_id, "approved", "prepared", reason=None)
+                app.ensure_worker()
+                tracker.add_task("prepare", job_id, note)
+                return "Claude is making your changes. This page updates when it's done.", f"/job/{job_id}"
             if path == "/submit":
                 app.ensure_worker()
                 for job_id in ids:

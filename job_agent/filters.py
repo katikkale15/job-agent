@@ -52,10 +52,48 @@ def title_season(title: str) -> tuple[str, datetime] | None:
     return f"{season.title()} {year}", datetime(year, month, day, 23, 59, tzinfo=UTC)
 
 
+US_WANTED = {"united states", "usa", "us", "u.s.", "us only", "anywhere in the us"}
+STATES = ("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY "
+          "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR").split()
+STATE_NAMES = ("alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|"
+               "idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|"
+               "minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|new mexico|"
+               "new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|"
+               "south carolina|south dakota|tennessee|texas|utah|vermont|virginia|washington|west virginia|"
+               "wisconsin|wyoming|puerto rico")
+US_PLACE = re.compile(
+    rf"united states|\busa\b|\bu\.s\.?(a\.?)?\b|\bus\b|america|,\s*({'|'.join(STATES)})\b|\b({STATE_NAMES})\b|"
+    r"\b(nyc|sf|south sf|bay area|silicon valley|manhattan|brooklyn|seattle|boston|chicago|austin|"
+    r"san francisco|los angeles|san jose|san diego|miami|las vegas|new york|pittsburgh|atlanta|denver)\b", re.I)
+# A US state code is also, e.g., Ontario's (ON is not one) or a country's: these name somewhere else.
+ABROAD = re.compile(r"canada|\buk\b|united kingdom|england|london|europe|emea|apac|latam|india|japan|tokyo|"
+                    r"singapore|germany|france|brussels|belgium|netherlands|amsterdam|ireland|dublin|switzerland|"
+                    r"zurich|israel|china|hong kong|taiwan|korea|australia|mexico|brazil|spain|poland|sweden", re.I)
+
+
+def in_us(place: str) -> bool:
+    """A listed location in the US: "Seattle, WA", "Remote in USA", "NYC"; not "Cambridge, UK",
+    "Toronto, ON" or "Tokyo". A bare "Remote" counts (the posting didn't say elsewhere)."""
+    text = place.strip()
+    if not text:
+        return False
+    if ABROAD.search(text) and not re.search(r"united states|\busa\b", text, re.I):
+        return False
+    if re.fullmatch(r"(fully )?remote", text, re.I):
+        return True
+    return bool(US_PLACE.search(text))
+
+
 def location_ok(job_locations: list[str], wanted: list[str]) -> bool:
-    """`Remote` means remote in the US (or unspecified); list e.g. "Remote in Canada" otherwise."""
+    """`Remote` means remote in the US (or unspecified); list e.g. "Remote in Canada" otherwise.
+    `United States` keeps a job with any listed location in the US."""
     if not wanted or any(w.lower() in ("any", "anywhere") for w in wanted):
         return True
+    if not any(p.strip() for p in job_locations):
+        return True  # No location given: the fit check reads the posting.
+    if any(w.lower().strip() in US_WANTED for w in wanted):
+        if any(in_us(p) for part in job_locations for p in re.split(r";| OR ", part)):
+            return True
     text = " ; ".join(job_locations).lower()
     if any(w.lower() == "remote" for w in wanted):
         if any("remote" in place.lower() and not REMOTE_ELSEWHERE.search(place)

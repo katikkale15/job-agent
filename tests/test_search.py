@@ -301,3 +301,64 @@ def test_a_phd_or_senior_title_is_capped_by_level():
     assert not matching.wrong_level("ML internships", {"title": "PhD Intern"}, resume + "\n### Ph.D. — MIT")
     assert matching.wrong_level("ML internships", {"title": "Senior Machine Learning Engineer"}, resume)
     assert not matching.wrong_level("ML internships", {"title": "Machine Learning Intern"}, resume)
+
+
+def test_community_lists_resolve_short_links_and_skip_unusable_rows(tmp_path, monkeypatch):
+    from job_agent import sources
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setattr(sources, "CACHE", tmp_path)
+    monkeypatch.delenv("JOB_LISTS", raising=False)
+    today = datetime.now(UTC).date()
+    lists = {
+        "vansh-intern": [
+            {"url": "https://go.vansh.nyc/a1", "company_name": "Acme", "title": "Data Science Intern",
+             "locations": ["New York, NY"], "season": "Summer", "active": True, "is_visible": True,
+             "date_posted": 1797984000, "sponsorship": "Other", "id": "1"},
+            {"url": "https://go.vansh.nyc/a2", "company_name": "Acme", "title": "Sales Intern",
+             "locations": [], "active": True, "is_visible": True, "id": "2"}],
+        "vansh-newgrad": [],
+        "zero2sudo": [
+            {"apply_url": "https://jobs.lever.co/globex/abc?utm_source=zero2sudo", "company": "Globex",
+             "position": "ML Engineer, New Grad", "location": "Remote", "type": "new_grad",
+             "date_seen": today.isoformat()},
+            {"apply_url": "https://jobs.lever.co", "company": "Initech", "position": "Data Engineer",
+             "type": "internship", "date_seen": today.isoformat()},  # Only the domain: no posting to open.
+            {"apply_url": "https://jobs.lever.co/old/1", "company": "Old", "position": "Data Analyst",
+             "type": "internship", "date_seen": (today - timedelta(days=200)).isoformat()}],
+    }
+    monkeypatch.setattr(sources, "fetch_cached", lambda client, url, name: lists[name])
+
+    class Client:
+        heads = 0
+
+        def head(self, url, follow_redirects=False):
+            Client.heads += 1
+
+            class R:
+                status_code, is_redirect = 302, True
+                headers = {"location": "https://jobs.ashbyhq.com/acme/0b7c6a50-3b6e-4b67-9c3f-0e1a2b3c4d5e"}
+            return R()
+
+    fields = ["ai_ml_data"]
+    jobs = sources.vansh_jobs(Client(), fields)
+    assert [(j["company"], j["url"]) for j in jobs] == [
+        ("Acme", "https://jobs.ashbyhq.com/acme/0b7c6a50-3b6e-4b67-9c3f-0e1a2b3c4d5e")]
+    assert jobs[0]["details"]["terms"] == ["Summer 2027"] and sources.job_ats(jobs[0]) == "ashby"
+    sources.vansh_jobs(Client(), fields)
+    assert Client.heads == 1  # Kept: a short link is followed once.
+    z = sources.zero2sudo_jobs(None, fields)
+    assert [(j["company"], j["job_type"]) for j in z] == [("Globex", "full_time")]
+    monkeypatch.setenv("JOB_LISTS", "vansh-intern")
+    assert sources.zero2sudo_jobs(None, fields) == []
+
+
+def test_a_polite_client_waits_out_429(monkeypatch):
+    import httpx
+
+    from job_agent import sources
+
+    answers = iter([httpx.Response(429, headers={"retry-after": "0"}), httpx.Response(200, text="ok")])
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: next(answers))
+    with sources.http(polite=True) as client:
+        assert client.get("https://example.workday.test/x").text == "ok"

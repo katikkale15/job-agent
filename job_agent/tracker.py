@@ -519,16 +519,23 @@ class Tracker:
         return cursor.lastrowid
 
     @locked
-    def claim_task(self, kinds: tuple[str, ...] = (), exclude: tuple[str, ...] = ()) -> dict | None:
-        """The oldest queued task, optionally only of `kinds` or of none of `exclude`."""
+    def claim_task(self, kinds: tuple[str, ...] = (), exclude: tuple[str, ...] = (),
+                   ats: tuple[str, ...] = ()) -> dict | None:
+        """The oldest queued task, optionally only of `kinds` or of none of `exclude`, and only
+        for jobs on these application systems (`ats`)."""
         where, args = "status = 'queued'", []
+        if ats:
+            where += f" AND job_id IN (SELECT id FROM jobs WHERE ats IN ({','.join('?' * len(ats))}))"
+            args += ats
         if kinds:
             where += f" AND kind IN ({','.join('?' * len(kinds))})"
             args += kinds
         if exclude:
             where += f" AND kind NOT IN ({','.join('?' * len(exclude))})"
             args += exclude
-        row = self.db.execute(f"SELECT * FROM tasks WHERE {where} ORDER BY id LIMIT 1", args).fetchone()
+        # A submit you pressed goes first: the resumed backlog has older ids and would hold it for hours.
+        row = self.db.execute(f"SELECT * FROM tasks WHERE {where} ORDER BY kind = 'submit' DESC, id LIMIT 1",
+                              args).fetchone()
         if not row:
             return None
         cursor = self.db.execute(

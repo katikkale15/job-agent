@@ -161,6 +161,11 @@ def fill_form(page, packet: dict, files: dict) -> None:
 
 def submit(page, ask) -> dict:
     before = visible_text(page)
-    page.locator("#btn-submit, button[type=submit]").first.click()
+    # The visible Submit button: Lever pages also hold hCaptcha's hidden submit button
+    # (#hcaptchaSubmitBtn), which matched first and timed out "not visible" on a Zoox submit.
+    button = page.locator("#btn-submit:visible")
+    if not button.count():
+        button = page.locator("button[type=submit]:visible:not(#hcaptchaSubmitBtn)")
+    button.first.click()
     return wait_for_result(page, ask, before=before, done_url=("/thanks",),
                            errors=".application-error, .error-message:visible, [class*=error]:visible")

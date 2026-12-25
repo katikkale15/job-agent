@@ -50,6 +50,8 @@ TASKS = {
     "web_search": ("standard", "low"),         # one search through Claude's web search, results as given
     "outreach": ("best", "medium"),            # emails and LinkedIn notes to people at the company
     "first_read": ("standard", "medium"),      # a hiring manager's read: a different model from the writer's
+    "ats_keywords": ("standard", "low"),       # a posting's search keywords, for `job-agent ats` (prepare gets them with the fit check)
+    "prescreen": ("light", "low"),             # the local model's quick first look, before the full fit check
 }
 DEFAULT_TASK = ("standard", "medium")
 # Per million tokens (input, output), for the spending cap. Cache reads cost a tenth of input.
@@ -75,6 +77,16 @@ def usage_of(usage: dict) -> dict:
 
 class SpendCapReached(RuntimeError):
     pass
+
+
+# Your Claude plan's usage limit (Claude Code says e.g. "Claude AI usage limit reached" or
+# "You've hit your limit · resets 3pm"): it ends only when the plan's window resets.
+USAGE_LIMIT = re.compile(r"usage limit|hit your (usage |session |weekly )?limit|limit reached|limit will reset|"
+                         r"resets? (at |in )?\d|rate[_ ]limit|\b429\b|too many requests", re.I)
+
+
+class UsageLimit(RuntimeError):
+    """Claude can't take more requests for now: the work waits and continues later, it hasn't failed."""
 
 
 class Model:
@@ -119,8 +131,19 @@ class Model:
             raise SpendCapReached(
                 f"Spending cap of ${self.spend_cap_usd:.2f} reached (spent ${self.spent_usd:.4f}).")
 
+    local = None        # An Ollama client (client() sets it) for the tasks in local_tasks.
+    local_tasks: tuple = ()
+
     def json(self, system: str, user: str, schema: dict, name: str = "answer") -> dict:
-        """A JSON object matching `schema`, asked again once if the reply doesn't fit."""
+        """A JSON object matching `schema`, asked again once if the reply doesn't fit. Tasks set to
+        run locally go to the local model first; if it's down or its reply doesn't fit, to Claude."""
+        if self.local is not None and name in self.local_tasks:
+            try:
+                return self.local.json(system, user, schema, name)
+            except Exception as problem:  # noqa: BLE001 - Claude answers instead; the trace says why.
+                trace.check("Local model answered", False, f"{str(problem)[:200]}; asked Claude instead.")
+                if name == "prescreen":
+                    raise  # Only a local pre-check is worth having: without one, the full check runs.
         error = ""
         for attempt in range(2):
             prompt = user if not attempt else (
@@ -188,6 +211,8 @@ Tools you can list in tool_calls:
                     done.update(text=json.dumps(value, ensure_ascii=False))
                 return value
             except RuntimeError as error:
+                if USAGE_LIMIT.search(str(error)) and not isinstance(error, UsageLimit):
+                    raise UsageLimit(str(error)) from None
                 # A momentary failure (overloaded, network, timeout) gets one more try; a usage
                 # limit or a sign-in problem won't fix itself in seconds, so those go straight back.
                 if attempt or not TRANSIENT.search(str(error)):
@@ -420,6 +445,77 @@ def has_api_credentials() -> bool:
                 or os.environ.get("ANTHROPIC_PROFILE") or os.path.isdir(os.path.expanduser("~/.config/anthropic")))
 
 
+# ----- A local model (Ollama) -------------------------------------------------------
+
+class Ollama:
+    """A model on this Mac through Ollama, for short structured steps (config.DEFAULT_LOCAL_TASKS).
+    Free and unlimited, so it spares your Claude plan; slower and less careful, so Claude keeps
+    everything an employer reads. Replies are held to the JSON Schema by Ollama itself."""
+
+    def __init__(self, model: str, url: str = "http://127.0.0.1:11434", timeout: float = 180):
+        self.model, self.url, self.timeout = model, url.rstrip("/"), timeout
+        self.calls = 0
+        self.last_usage: dict = {}
+        self._one = threading.Lock()  # One at a time: 16 GB holds one model, not parallel contexts.
+
+    def unload(self) -> list[str]:
+        """Take every model out of memory now (keep_alive 0), e.g. while Claude's limit pauses the
+        run: the local steps are useless without Claude, and the model holds 4-8 GB of a 16 GB Mac."""
+        import httpx
+
+        try:
+            loaded = [m["name"] for m in httpx.get(f"{self.url}/api/ps", timeout=5).json().get("models", [])]
+            for name in loaded:
+                httpx.post(f"{self.url}/api/generate", json={"model": name, "keep_alive": 0}, timeout=30)
+            return loaded
+        except Exception:  # noqa: BLE001 - Ollama not running: nothing to unload.
+            return []
+
+    def available(self) -> bool:
+        import httpx
+
+        try:
+            names = [m["name"] for m in httpx.get(f"{self.url}/api/tags", timeout=3).json().get("models", [])]
+        except (httpx.HTTPError, ValueError):
+            return False
+        return any(n == self.model or n.split(":")[0] == self.model for n in names)
+
+    def json(self, system: str, user: str, schema: dict, name: str = "answer") -> dict:
+        import httpx
+
+        error = ""
+        for attempt in range(2):
+            prompt = user if not attempt else f"{user}\n\nYour previous reply was not valid ({error}). Reply again."
+            body = {"model": self.model, "stream": False, "think": False, "format": schema,
+                    "keep_alive": "2m", "options": {"temperature": 0, "num_ctx": 8192},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+            with self._one, recorded(self, name, f"local:{self.model}", "-", system, prompt) as done:
+                reply = httpx.post(f"{self.url}/api/chat", json=body, timeout=self.timeout)
+                reply.raise_for_status()
+                data = reply.json()
+                text = data.get("message", {}).get("content", "")
+                self.calls += 1
+                self.last_usage = {"input": data.get("prompt_eval_count", 0), "output": data.get("eval_count", 0),
+                                   "cost_usd": 0.0, "local": True}
+                done.update(text=text)
+            try:
+                value = parse_json(text)
+                check(value, schema)
+                return value
+            except ValueError as problem:
+                error = str(problem)
+        raise ValueError(f"Local model did not return valid JSON: {error}")
+
+
+def with_local(model: "Model", settings) -> "Model":
+    """Give a Claude client the local model, when one is set and Ollama has it."""
+    if model is not None and getattr(settings, "local_model", ""):
+        local = Ollama(settings.local_model, settings.local_url)
+        if local.available():
+            model.local, model.local_tasks = local, tuple(settings.local_tasks)
+    return model
+
+
 def client(settings):
     """The model for this run, or None if none is set up.
 
@@ -429,9 +525,9 @@ def client(settings):
     if backend == "off":
         return None
     if backend == "claude-code" or (backend == "auto" and shutil.which("claude")):
-        return ClaudeCode(settings.model, settings.tier_models)
+        return with_local(ClaudeCode(settings.model, settings.tier_models), settings)
     if backend == "anthropic" or (backend == "auto" and has_api_credentials()):
-        return AnthropicAPI(settings.model, settings.spend_cap_usd, settings.tier_models)
+        return with_local(AnthropicAPI(settings.model, settings.spend_cap_usd, settings.tier_models), settings)
     return None
 
 

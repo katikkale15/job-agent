@@ -25,6 +25,7 @@ SCHOOLS = ["New York University", "New York Institute of Technology", "Columbia 
 FIELDS = [
     ("_systemfield_name", "String", "Name", True, []),
     ("_systemfield_email", "Email", "Email", True, []),
+    ("q-phone", "Phone", "Phone", True, []),
     ("_systemfield_resume", "File", "Resume", True, []),
     ("_systemfield_location", "Location", "Location", True, []),
     ("q-sponsor", "Boolean", "Will you now or in the future require visa sponsorship?", True, []),
@@ -66,12 +67,17 @@ def form_page() -> str:
     radios = "".join(
         f'<div><input type="radio" id="{FORM_ID}_q-source-labeled-radio-{i}" name="{FORM_ID}_q-source" '
         f'value="{html.escape(o)}"><label for="{FORM_ID}_q-source-labeled-radio-{i}">{html.escape(o)}</label></div>'
-        for i, o in enumerate(FIELDS[5][4]))
+        for i, o in enumerate(FIELDS[6][4]))
     months = "".join(f"<option>{m}</option>" for m in ["January", "May", "September"])
     years = "".join(f"<option>{y}</option>" for y in range(2030, 2015, -1))
     parts = [
         entry("_systemfield_name", '<input id="_systemfield_name" name="_systemfield_name" type="text">', "Name", True),
         entry("_systemfield_email", '<input id="_systemfield_email" name="_systemfield_email" type="email">', "Email", True),
+        entry("q-phone", '<input id="q-phone" name="q-phone" type="tel">'
+              '<div><input type="radio" id="q-phone-sms-yes" name="communicationConsent" value="yes">'
+              '<label for="q-phone-sms-yes">communicationConsent</label>'
+              '<input type="radio" id="q-phone-sms-no" name="communicationConsent" value="no">'
+              '<label for="q-phone-sms-no">communicationConsent</label></div>', "Phone", True),
         entry("_systemfield_resume", '<input id="_systemfield_resume" name="resume" type="file"><span class="file-name"></span>',
               "Resume", True),
         entry("_systemfield_location", combo("location", PLACES, "Start typing..."), "Location", True),
