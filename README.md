@@ -4,7 +4,7 @@
 
 **Your own job-application agent, powered by Claude.**
 It finds the jobs worth applying to, tailors your resume to each one, drafts honest answers,
-and applies only after you approve.
+and applies only when you press Submit.
 
 ![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white) ![Claude](https://img.shields.io/badge/Claude-Pro%20%C2%B7%20Max%20%C2%B7%20API-475569) ![Runs locally](https://img.shields.io/badge/runs-on%20your%20laptop-4f46e5)
 
@@ -23,8 +23,9 @@ and applies only after you approve.
 - **Says how to apply**, not just whether: each job gets **Reach out first**, **Apply** or **Think twice**, decided in code from the posting's dates, earlier listings of the role, your own applications and the people found (in Lever's 2016 data, a referral was about 9 times as likely to lead to a hire; roles open for months or posted again often aren't really hiring).
 - **Prepares** an application: it reads the full posting, checks your fit requirement by requirement, tailors your resume, researches the company, and drafts every answer, each with its source.
 - **Reads it as the hiring manager would** before you approve: a different model gives the packet a quick first pass and says which pile it lands in, what they'd remember, and up to three lines that hurt it, with fixes from your real material. Each quoted line is checked to be in the application.
-- **Finds people to contact** at the company (someone from your school, someone in the role, the recruiter) and drafts a short email and LinkedIn note for each, the way career advisers recommend. You send them from your own email.
-- **Applies** only after you approve, on Greenhouse, Lever, Ashby and Workday, typing exactly the answers you approved.
+- **Finds people to contact** after you submit (or before, if you choose), at the company (someone from your school, someone in the role, the recruiter) and drafts a short email and LinkedIn note for each, the way career advisers recommend. You send them from your own email.
+- **Applies** only when you press **Submit application** on its review page, on Greenhouse, Lever, Ashby and Workday, typing exactly the answers you saw. Sites with a CAPTCHA are never attempted: you get an **Apply yourself** page with the resume, letter and every answer ready to copy and paste.
+- **Spares your Claude plan** with an optional local model ([Ollama](#local-model-ollama)) that reads postings and sets aside jobs the posting itself rules out (PhD only, another term), quoting it, before Claude spends anything.
 - **Writes like you, not like AI.** Resumes, letters, answers and outreach follow a [writing guide](docs/writing-guide.md) built from hiring research, checked in code for stock phrases and length limits, and tested on real postings ([eval](docs/writing-eval.md)). Resume PDFs keep your style and read cleanly in applicant tracking systems.
 - **Talks with you.** The Assistant tab is a chat that can do everything the app does, and search the web too.
 - **Shows its work.** Every application has a "How this was made" timeline: each step, which model did it, what it was asked and answered, and every check in code that passed or caught something. The How it works tab explains each design choice.
@@ -77,7 +78,7 @@ Use the dashboard, or just ask. "Find my 5 best matches, one per company, and pr
 </td>
 <td valign="top">
 
-**6. Approve, then it applies.** Questions only you can answer are flagged. Nothing is sent until you approve.
+**6. Review, then Submit.** One page per job: what happened, the resume and letter, any questions only you can answer, and people to contact with a LinkedIn note and email to copy. **Submit application** is the approval; **Request changes** tells Claude what to fix. Nothing is sent until you press it.
 
 <img src="docs/screenshots/review.png" alt="An application ready for review">
 </td>
@@ -87,11 +88,13 @@ Use the dashboard, or just ask. "Find my 5 best matches, one per company, and pr
 ## Quick start
 
 You need [uv](https://docs.astral.sh/uv/), Google Chrome and [Claude Code](https://code.claude.com/docs/en/setup).
+[Ollama](#local-model-ollama) is optional and saves Claude usage.
 
 ```sh
-git clone https://github.com/wid0gast/job-agent.git
+git clone https://github.com/katikkale15/job-agent.git
 cd job-agent
 uv sync
+uv run job-agent setup         # creates profile/ and .env from the examples
 uv run job-agent dashboard     # opens on http://127.0.0.1:8770
 ```
 
@@ -99,6 +102,64 @@ The dashboard walks you through the rest: connect Claude, upload your resume, de
 No resume handy? Try [`examples/jane-doe-resume.pdf`](examples/jane-doe-resume.pdf), a made-up candidate.
 
 For resumes in your own LaTeX style, also install [Tectonic](https://tectonic-typesetting.github.io/) (`brew install tectonic`).
+
+## Set up with Claude Code
+
+Open Claude Code in an empty folder and paste:
+
+> Set up Job Agent from https://github.com/katikkale15/job-agent for me: clone it, then follow the "Set up with Claude Code" steps in its README, including the Ollama local model. Tell me when the dashboard is open.
+
+Claude follows these steps (each one checks itself; stop and ask if one fails):
+
+1. **Tools.** On macOS with [Homebrew](https://brew.sh):
+   ```sh
+   brew install uv ollama tectonic
+   ls "/Applications/Google Chrome.app" >/dev/null || echo "Install Google Chrome from google.com/chrome"
+   ```
+2. **The app.**
+   ```sh
+   git clone https://github.com/katikkale15/job-agent.git && cd job-agent
+   uv sync
+   uv run job-agent setup
+   uv run pytest -q tests/test_systems.py     # under a minute; runs fake job sites, no model, nothing spent
+   ```
+3. **The local model.** Check the Mac's memory (`sysctl -n hw.memsize`): 16 GB or less takes `qwen3.5:4b` (about 3.4 GB); 32 GB or more can take `qwen3.5:9b`.
+   ```sh
+   brew services start ollama
+   ollama pull qwen3.5:4b
+   curl -s http://127.0.0.1:11434/api/tags      # lists the model
+   ```
+   Then set these in `.env` (it is created by `setup`, and never committed):
+   ```sh
+   LOCAL_MODEL=qwen3.5:4b
+   PRESCREEN=on
+   JOB_AGENT_PREPARE_LANES=2
+   ```
+4. **Start it.** `uv run job-agent dashboard`, then open http://127.0.0.1:8770. The page walks the person through the rest: **Connect Claude** (their own Pro or Max sign-in), upload a resume, describe the jobs they want.
+
+The person does these themselves: sign in to Claude, upload their own resume and fill in their profile, and press every **Submit application**. Claude never submits for them.
+
+## Local model (Ollama)
+
+A small model on your own Mac does the short, mechanical steps, so your Claude plan goes to the writing:
+
+| Step | What it does |
+| --- | --- |
+| `posting_facts` | Reads each posting for dates, pay and term |
+| `prescreen` | Sets aside a job only when the posting itself rules you out: PhD only, undergraduates only, another term, no CPT/OPT. Each reason must quote the posting, and code checks the quote is really there and really says that. |
+| `ats_keywords` | Pulls the posting's keywords for the ATS score |
+
+About 60% of jobs end at the fit check, so the pre-check saves the most. If Ollama isn't running, Claude does these steps instead, and nothing breaks.
+
+| Setting (`.env`) | Meaning |
+| --- | --- |
+| `LOCAL_MODEL` | The Ollama model, e.g. `qwen3.5:4b`. Empty turns the local model off. |
+| `PRESCREEN` | `on` runs the pre-check before Claude's fit check. |
+| `LOCAL_TASKS` | Which steps run locally (default `posting_facts,prescreen,ats_keywords`). |
+| `LOCAL_MODEL_URL` | Default `http://127.0.0.1:11434`. |
+| `JOB_AGENT_PREPARE_LANES` | Prepares at a time (default 3). Use 2 on a 16 GB Mac. |
+
+The model stays in memory for 2 minutes after its last use, and is unloaded at once while Claude's usage limit pauses the queue. If the laptop feels slow, check with `ollama ps`; stop it with `brew services stop ollama`. Set aside a job wrongly? Its page has **Prepare anyway**, which runs Claude's full check.
 
 ## Connecting Claude
 
@@ -114,6 +175,7 @@ Each task gets a model that fits it, so simple work doesn't spend your best mode
 | **Haiku 5.5** | Ranking job titles in bulk (the fit check reads the full posting later) |
 | **Sonnet 5.5** | The assistant chat (pick another model per chat), reading resume PDFs, profile facts, company research |
 | **Opus 5.5** | Fit checks, tailored resumes, cover letters, application answers, filling unfamiliar forms |
+| **Ollama** (optional, on your Mac) | Reading postings, the dealbreaker pre-check, ATS keywords ([details](#local-model-ollama)) |
 
 The dashboard's Connect page shows the full list. `CLAUDE_MODEL_LIGHT`, `_STANDARD` and `_BEST` swap a tier, and `CLAUDE_MODEL` uses one model for everything.
 
@@ -123,7 +185,7 @@ Job Agent is a personal tool: each person runs it on their own computer with the
 
 - **Truthful.** Every answer comes from your resume, profile or what you've told it. A tailored resume is rejected if it contains a number your master resume doesn't.
 - **Can't be steered by the page.** The model sees only what a person could see; hidden instructions and trap fields never reach it.
-- **Human checks stay human.** It never tries to solve CAPTCHAs. It asks you for one-time codes, and keeps site passwords in your macOS Keychain.
+- **Human checks stay human.** It never tries to solve CAPTCHAs: a site that shows one becomes an Apply yourself page. It asks you for one-time codes, and keeps site passwords in your macOS Keychain.
 - **Quality over volume.** A daily submit cap, per-company limits and your approval on every application.
 - **Nothing hidden.** Each job's timeline records every model request and every check, so you can see why it did what it did.
 
@@ -133,4 +195,5 @@ Job Agent is a personal tool: each person runs it on their own computer with the
 
 - **[The full guide](docs/GUIDE.md):** the agents, every setting, Workday, importing your job sheet, and the code map.
 - **Tests:** `uv run pytest` runs the whole flow against copies of Greenhouse, Lever, Ashby and Workday, including hidden-instruction traps. No model is called and nothing is spent.
+- **Credit:** forked from [wid0gast/job-agent](https://github.com/wid0gast/job-agent).
 - **Class app store version:** on the [`class-platform`](https://github.com/wid0gast/job-agent/tree/class-platform) branch.
