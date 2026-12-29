@@ -48,6 +48,11 @@ def fetch(ctx, job: dict) -> dict:
             page.wait_for_load_state("networkidle", timeout=8000)
         except PlaywrightError:
             pass
+        try:  # Some boards (UltiPro) fill the posting in after the network goes quiet: 22 words came back.
+            page.wait_for_function("() => (document.body.innerText || '').split(/\\s+/).length > 120",
+                                   timeout=12000)
+        except PlaywrightError:
+            pass
         return {"html": with_frames(page, job.get("title") or ""), "url": page.url,
                 "status": response.status if response else None}
     finally:
@@ -287,7 +292,7 @@ class Explorer:
 
     def enter_code(self, ref: str):
         code = self.ask_user("The site sent a verification code to your email. Enter it here.")["reply"]
-        self.view.fill(ref, code.strip())
+        self.view.enter_code(ref, re.sub(r"\s+", "", code))
         self.record(ref, "fill", auth=True, secret="code")
         return self.observed("entered the code")
 

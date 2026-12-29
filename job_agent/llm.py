@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -43,8 +44,8 @@ TASKS = {
     "fit": ("best", "medium"),                 # decides whether you apply at all
     "tailored_resume": ("best", "medium"),     # what recruiters read; must not invent (high wrote the same page, slower)
     "cover_letter": ("best", "high"),
-    "form_answers": ("best", "medium"),        # answers and essays sent to employers
-    "explore": ("best", "medium"),             # agent: fills unfamiliar forms on live sites
+    "form_answers": ("best", "high"),          # answers and essays sent to employers: careful with repeated blocks
+    "explore": ("best", "high"),               # agent: fills unfamiliar forms on live sites
     "discover": ("standard", "low"),           # web searches on job sites; code reads what's found
     "people": ("standard", "medium"),          # agent: finds people to contact; code checks each one
     "web_search": ("standard", "low"),         # one search through Claude's web search, results as given
@@ -229,11 +230,23 @@ Tools you can list in tool_calls:
                    "--model", model, "--effort", effort]
         # An API key in the environment would take precedence over your Claude login.
         env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+        # Its own process group, so a timeout kills Claude Code and anything it started: a child
+        # left holding the output pipe would otherwise keep this call waiting forever.
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=self.workdir, env=env, start_new_session=True)
         try:
-            done = subprocess.run(command, input=prompt, capture_output=True, text=True,
-                                  timeout=600, cwd=self.workdir, env=env)
+            stdout, stderr = proc.communicate(prompt, timeout=600)
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
             raise RuntimeError("Claude Code took more than 10 minutes to answer.") from None
+        done = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         try:
             reply = json.loads(done.stdout)
         except json.JSONDecodeError:

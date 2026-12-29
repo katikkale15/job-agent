@@ -539,8 +539,9 @@ def build(job: dict, ctx, log, note: str = "") -> dict:
             trace.note("Workday has no letter field, but its resume upload takes a second file: a letter is attached there.")
         if wants_letter:
             make_letter()
-            letter_field.update(value="cover_letter", source="model-essay",
-                                note="Tailored cover letter (see documents).")
+            if letter_field:  # Workday has none: the letter rides along with the resume upload.
+                letter_field.update(value="cover_letter", source="model-essay",
+                                    note="Tailored cover letter (see documents).")
         elif letter_field:
             trace.note(f"No cover letter: the form's letter field is {'required' if letter_field['required'] else 'optional'} "
                        f"and your setting is “{LETTER_MODES[mode]}” (Search page).")
@@ -804,6 +805,14 @@ def letter_length(letter: str) -> list[str]:
     return []
 
 
+def letter_to(job: dict) -> dict:
+    """Who the letter is addressed to: the company, the office's city, the role."""
+    place = (job.get("location") or "").split(";")[0].split(" OR ")[0].strip()
+    if re.search(r"remote|anywhere|multiple|various", place, re.I):
+        place = ""
+    return {"company": job.get("company") or "", "location": place, "title": job.get("title") or ""}
+
+
 LETTER_MODES = {"always": "whenever the form has a cover letter field", "required": "only when the form requires one",
                 "never": "never"}
 
@@ -843,7 +852,7 @@ def write_letter(ctx, job: dict, description: str, profile: dict, master: str, f
                     not invented, f"Contains {invented}: check it before approving." if invented else "")
         step.summary = f"{len(letter.split())} words" + (f", {len(facts)} company fact(s) available" if facts else "")
         return documents.save_letter(ctx.headless, folder, f"{stem}_Cover_Letter", letter, contact,
-                                     f"{full_name} Cover Letter")
+                                     f"{full_name} Cover Letter", letter_to(job))
 
 
 def add_letter(job_id: int, ctx, log=print) -> str:
@@ -1243,7 +1252,7 @@ def _render(job_id: int, ctx, log) -> str:
         letter = docs["cover_letter"]
         text = Path(letter["markdown"]).read_text(encoding="utf-8")
         docs["cover_letter"] = documents.save_letter(ctx.headless, folder, Path(letter["pdf"]).stem, text,
-                                                     contact, f"{full_name} Cover Letter")
+                                                     contact, f"{full_name} Cover Letter", letter_to(job))
         done.append("cover letter")
     packet["approved_hash"] = None
     packets.store(packet)

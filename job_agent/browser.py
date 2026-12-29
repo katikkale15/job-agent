@@ -152,15 +152,29 @@ class Browser:
             # Fall back to Playwright's Chromium when Chrome is unavailable.
             self.context = self.playwright.chromium.launch_persistent_context(**options)
         self.context.set_default_timeout(15000)
-        self.page: Page = (
+        self._page: Page = (
             self.context.pages[0] if self.context.pages else self.context.new_page()
         )
         self.context.on("page", self._adopt)
 
     def _adopt(self, page: Page) -> None:
         # "Apply" buttons commonly open the employer's form in a new tab.
-        self.page = page
+        self._page = page
         page.set_default_timeout(15000)
+
+    @property
+    def page(self) -> Page:
+        """The tab in use; if it was closed (a popup that closed, or you closed the tab), the
+        newest open tab, or a new one."""
+        if self._page.is_closed():
+            open_pages = [p for p in self.context.pages if not p.is_closed()]
+            self._page = open_pages[-1] if open_pages else self.context.new_page()
+            self._page.set_default_timeout(15000)
+        return self._page
+
+    @page.setter
+    def page(self, value: Page) -> None:
+        self._page = value
 
     def close(self) -> None:
         try:

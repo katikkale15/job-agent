@@ -24,6 +24,9 @@ class Passwords:
     def set(self, site, email, password):
         self.saved[(site, email)] = password
 
+    def forget(self, site, email):
+        self.saved.pop((site, email), None)
+
 
 @pytest.fixture()
 def ctx(env, site, tmp_path, monkeypatch):  # noqa: F811
@@ -154,3 +157,26 @@ def test_workday_salesforce_style_saved_choice_error_page_and_other_menus(ctx):
     assert sent["source"] == "Contoso Robotics Careers Website"
     assert sent["countryPhoneCode"] == "United States of America (+1)"
     assert demo_workday.ERROR_PAGES["left"] == 0
+
+
+def test_workday_letter_always_goes_in_as_a_second_file(ctx, monkeypatch):
+    # Workday forms have no letter field: with letters on, one is still written (Samsung crashed here).
+    from job_agent import config
+
+    monkeypatch.setattr(config, "letter_mode", lambda profile, settings: "always")
+
+    class Letters(Model):
+        def json(self, system, user, schema, name):
+            if name == "cover_letter":
+                return {"letter_markdown": "Dear Contoso team,\n\nI build evaluation tools.\n\nJane Doe"}
+            return super().json(system, user, schema, name)
+
+    ctx.llm = Letters()
+    url = f"{ctx.site}/wd/{demo_workday.SITE}/{demo_workday.JOB_PATH}"
+    ctx.tracker.add_lead(url, "test", demo_workday.COMPANY, demo_workday.TITLE, "New York, NY",
+                         ats="workday", job_type="internship",
+                         details={"locations": ["NYC"], "terms": ["Summer 2027"]})
+    job = ctx.tracker.leads(10)[-1]["id"]
+    assert prepare.prepare(job, ctx, log=print) == "prepared", ctx.tracker.get(job)["reason"]
+    packet = json.loads(open(ctx.tracker.get(job)["packet_dir"] + "/packet.json").read())
+    assert (packet.get("documents") or {}).get("cover_letter")

@@ -226,6 +226,24 @@ Form:
   Otherwise write what the question needs: about 60-120 words for a simple
   "why" or "what excites you", 120-200 for a story or a project.
 
+Repeated blocks (education, employment history): questions come in form
+order ("order"); a label that repeats has "entry" (1, 2, 3...), one per
+school or job. Each entry is one real school or job, and every question with
+the same entry number is about that same one:
+- Education: entry 1 is the degree in progress or most recent, entry 2 the
+  one before, from the profile's education list in order. "Did you
+  graduate?" is No for a degree still in progress; "last year completed"
+  counts finished years of that degree only. Never merge two degrees into
+  one answer, and never put a degree's details under another school's entry.
+- Employment: entry 1 is the current or most recent job, then earlier ones.
+  "Still employed" only when the job's dates run to the present; otherwise
+  the reason the material gives (e.g. "left to start my MS at NYU" when the
+  timeline shows that), or supported=false. A job's dates, title and
+  employer must all belong to the same job.
+- An entry with no matching school or job (more blocks than the material
+  has): leave every question in it empty (supported=false).
+- "Highest degree earned" means completed: an in-progress degree doesn't count.
+
 What makes an essay good:
 - "Why us" or "what excites you": one or two specific things about this
   company, team or role (from company_facts or the posting), each tied to
@@ -290,6 +308,13 @@ Shape: 200-300 words, three or four short paragraphs, then the sign-off.
   company_facts or the posting (a product, a paper, the team's work, how the
   role works), tied to the candidate. Not the company's description of itself
   (its mission, its values, "rigorous process"), and no praise.
+- Sound like a student writing a normal letter, not a hook: don't quote the
+  posting back ("One line ... stood out to me: '...'"), no punchline
+  sentences ("the baseline won"), no "Instead of X, I did Y" setups, no
+  rhetorical turns. Vary sentence length the way people do; a plain
+  first sentence that says who the candidate is and what they want is fine
+  ("I'm a <degree> student at <school>, and I'd like to join <team> as
+  a <role> this summer.").
 - Close: one or two plain sentences (interest in talking, thanks). No "I am
   confident" or "valuable asset".
 - Gaps: don't open with or dwell on what the candidate lacks. Address a gap

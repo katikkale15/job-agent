@@ -91,6 +91,60 @@ CONSISTENT = re.compile(
     r"authori[sz]ed to work|sponsor|graduat|e-?mail|phone|first name|last name|gpa", re.I)
 
 
+def _year(text) -> int | None:
+    found = re.findall(r"\b(19|20)(\d\d)\b", str(text or ""))
+    return int("".join(found[-1])) if found else None
+
+
+def history_problems(answers: list[dict], profile: dict) -> list[str]:
+    """Education and job-history answers that mix up entries: a degree in progress called
+    finished, an ended job called current, a start and end year from two different degrees."""
+    from datetime import date
+
+    this_year = date.today().year
+    degrees = profile.get("education") or []
+    in_progress = [d for d in degrees if (_year(d.get("graduation")) or 0) > this_year
+                   or ((_year(d.get("graduation")) or 0) == this_year and date.today().month < 6)]
+    progress_schools = {re.sub(r"\W+", " ", (d.get("school") or "").lower()).strip() for d in in_progress}
+    problems = []
+    filled = [a for a in answers if a.get("value") not in (None, "", [])]
+    for i, a in enumerate(filled):
+        label, value = a["label"].lower(), str(a["value"]).lower()
+        near = " ".join(str(b.get("value") or "").lower() for b in filled[max(0, i - 3):i])
+        near = re.sub(r"\W+", " ", near)
+        if re.search(r"did you graduate|degree (earned|completed|received)\?$", label) and value.startswith("yes") \
+                and any(school and school in near for school in progress_schools):
+            problems.append(f"“{a['label']}” says Yes, but the school just before it is a degree still in progress.")
+        if re.search(r"highest.*(degree|education).*(earned|completed|received|have)", label) and in_progress \
+                and re.search(r"master|\bms\b|m\.s|graduate degree", value) \
+                and any(re.search(r"^m|master", (d.get("degree") or "").lower()) for d in in_progress):
+            problems.append(f"“{a['label']}” is {a['value']!r}, but your master's is still in progress.")
+        if "still employed" in value:
+            dates = next((str(b.get("value")) for b in reversed(filled[:i])
+                          if re.search(r"date", b["label"], re.I)), "")
+            tail = dates.split("-")[-1] if "-" in dates else ""
+            end = _year(tail)
+            month = re.search(r"\b(\d{1,2})/", tail)
+            ended = end and not re.search(r"present|current|now", tail, re.I) and (
+                end < this_year or (end == this_year and month and int(month.group(1)) < date.today().month))
+            if ended:
+                problems.append(f"“{a['label']}” says still employed, but that job's dates end {tail.strip()}.")
+    def education_row(a):  # Workday's work history uses startDate/endDate keys with the same labels.
+        return not re.search(r"startDate|endDate|workExperience|jobTitle", a.get("key") or "")
+
+    starts = [a for a in filled if education_row(a)
+              and re.fullmatch(r"start date year|start year|from \(year\)", a["label"].strip().lower())]
+    ends = [a for a in filled if education_row(a)
+            and re.fullmatch(r"end date year|end year|to( \(actual or expected\))? \(year\)", a["label"].strip().lower())]
+    if len(starts) == 1 and len(ends) == 1 and degrees:
+        s_year, e_year = _year(starts[0]["value"]), _year(ends[0]["value"])
+        pairs = {(_year(d.get("start")), _year(d.get("graduation"))) for d in degrees}
+        if s_year and e_year and (s_year, e_year) not in pairs:
+            problems.append(f"Education dates {s_year}–{e_year} don't match any one degree in your profile "
+                            f"({', '.join(f'{a}–{b}' for a, b in sorted(pairs, key=str))}).")
+    return problems
+
+
 def consistency(packet: dict, profile: dict) -> list[str]:
     """Answers that contradict your profile or resume. These block approval."""
     problems = []
@@ -101,6 +155,7 @@ def consistency(packet: dict, profile: dict) -> list[str]:
         if expected and norm(str(expected[0])) != norm(str(answer["value"])):
             problems.append(f"“{answer['label']}” is {answer['value']!r}, "
                             f"but your profile says {expected[0]!r}.")
+    problems += history_problems(packet["answers"], profile)
     resume = (packet.get("documents") or {}).get("resume")
     email = profile.get("contact", {}).get("email")
     if resume and email and email in config.read_master_resume():

@@ -25,6 +25,8 @@ import string
 import time
 from urllib.parse import urlsplit
 
+from playwright.sync_api import Error as PlaywrightError
+
 from . import config
 
 from .pageview import goto
@@ -49,6 +51,9 @@ class Passwords:
 
     def set(self, site: str, email: str, password: str) -> None:
         config.set_password(f"{KEYCHAIN}:{site}", email, password)
+
+    def forget(self, site: str, email: str) -> None:
+        config.delete_password(f"{KEYCHAIN}:{site}", email)
 
 
 PASSWORDS = Passwords()
@@ -96,6 +101,26 @@ def fetch(client, board: str, job_path: str) -> dict:
     return {"title": info.get("title"), "html": info.get("jobDescription", ""), "data": info}
 
 
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+          "october", "november", "december"]
+
+
+def date_part(value: str, part: str) -> str:
+    """One box of a Workday date from a whole date: "June 2027" → month "06", day "01", year "2027"."""
+    if re.fullmatch(r"\d{1,4}", value.strip()):
+        return value.strip()
+    low = value.lower()
+    month = next((i + 1 for i, m in enumerate(MONTHS) if m[:3] in low), None)
+    numbers = re.findall(r"\d+", value)
+    year = next((n for n in numbers if len(n) == 4), "")
+    if re.fullmatch(r"\s*\d{1,2}/\d{1,2}/\d{4}\s*", value):
+        mm, dd, year = value.strip().split("/")
+        month, day = int(mm), dd
+    else:
+        day = next((n for n in numbers if len(n) <= 2), "1")
+    return {"month": f"{month or 1:02d}", "day": f"{int(day):02d}", "year": year}.get(part, value)
+
+
 def apply_url(board: str, job_path: str) -> str:
     return f"{board}/{job_path}/apply/applyManually"
 
@@ -114,6 +139,8 @@ FIELDS_JS = r"""
   const fields = [];
   for (const box of document.querySelectorAll('[data-automation-id^="formField-"]')) {
     if (!visible(box) || box.parentElement.closest('[data-automation-id^="formField-"]')) continue;
+    // A file drop zone ("Upload a file (5MB max)") is the resume upload, read below as resume-upload.
+    if (box.querySelector('input[type=file], [data-automation-id="file-upload-input-ref"]')) continue;
     const key = box.dataset.automationId;
     box.setAttribute('data-agent-key', key);
     const title = box.querySelector('legend, label');
@@ -336,30 +363,51 @@ def fill_field(page, field: dict, value, files: dict) -> None:
         path = files.get(value)
         if not path:
             raise FillError(key, field["label"], f"no {value} file in the packet")
-        holder.locator('input[data-automation-id="file-upload-input-ref"]').set_input_files(str(path))
-        holder.locator('[data-automation-id="file-upload-successful"], '
-                       f'[data-automation-id="file-upload-item"]:has-text("{path.name}")').first.wait_for(timeout=30000)
-        settle(page)
+        def attached(name: str) -> bool:
+            # A draft from an earlier try keeps its files: don't upload them twice.
+            return page.locator(f'[data-automation-id="file-upload-item"]:has-text("{name}")').count() > 0
+
+        def upload(file) -> None:
+            if attached(file.name):
+                return
+            target = holder.locator('input[data-automation-id="file-upload-input-ref"]')
+            if not target.count():
+                target = page.locator('input[data-automation-id="file-upload-input-ref"]')
+            target.first.set_input_files(str(file))
+            page.locator(f'[data-automation-id="file-upload-item"]:has-text("{file.name}"), '
+                         '[data-automation-id="file-upload-successful"]').first.wait_for(timeout=30000)
+            settle(page)
+
+        upload(path)
         letter = files.get("cover_letter")
         if key == "resume-upload" and letter and letter != path:
             # No letter field on Workday: the resume upload takes the letter as a second file.
-            holder.locator('input[data-automation-id="file-upload-input-ref"]').set_input_files(str(letter))
-            holder.locator(f'[data-automation-id="file-upload-item"]:has-text("{letter.name}")').first.wait_for(timeout=30000)
-            settle(page)
+            upload(letter)
         return
     if widget == "radio":
         inputs = holder.locator("input[type=radio]")
         labels = [clean(inputs.nth(i).evaluate(
-            "el => document.querySelector(`label[for=\"${CSS.escape(el.id)}\"]`)?.innerText || el.value"))
+            "el => document.querySelector(`label[for=\"${CSS.escape(el.id)}\"]`)?.innerText || el.closest('label')?.innerText || el.value"))
             for i in range(inputs.count())]
         check_labeled(inputs, labels, [value], field)
         return
     if widget == "checkbox":
         inputs = holder.locator("input[type=checkbox]")
         labels = [clean(inputs.nth(i).evaluate(
-            "el => document.querySelector(`label[for=\"${CSS.escape(el.id)}\"]`)?.innerText || el.value"))
+            "el => document.querySelector(`label[for=\"${CSS.escape(el.id)}\"]`)?.innerText || el.closest('label')?.innerText || el.value"))
             for i in range(inputs.count())]
-        check_labeled(inputs, labels, value if isinstance(value, list) else [value], field, only=True)
+        wanted = value if isinstance(value, list) else [value]
+        check_labeled(inputs, labels, wanted, field, only=True)
+        # Workday's React state can miss a click on the hidden input (the page then says the
+        # box is required): click the visible label too, then put the box back if it toggled.
+        for i, text in enumerate(labels):
+            if any(same_text(text, str(w)) for w in wanted):
+                target = inputs.nth(i)
+                label = page.locator(f'label[for="{target.get_attribute("id")}"]')
+                if label.count():
+                    label.first.click(timeout=3000)
+                    if not target.is_checked():
+                        label.first.click(timeout=3000)
         return
     if widget == "toggle":
         holder.locator("input[type=checkbox]").set_checked(str(value).lower().startswith("y"), force=True)
@@ -387,6 +435,8 @@ def fill_field(page, field: dict, value, files: dict) -> None:
             choose_prompt(page, holder, str(item), field)
         return
     target = holder if widget == "date" else holder.locator("textarea, input:not([type=hidden])").first
+    if widget == "date":
+        value = date_part(str(value), key.rsplit("|", 1)[-1])
     target.fill(text_value(value))
     target.press("Tab")
     if widget != "date" and not same_text(target.input_value(), value):
@@ -480,6 +530,7 @@ def sign_in_or_create(page, email: str, ask, tracker, log) -> None:
     """Get past the account wall: sign in with the stored password, or create the account."""
     site = site_of(page)
     password = PASSWORDS.get(site, email)
+    just_created = password is None
     if password is None:
         log(f"  creating a Workday account on {site}")
         create_link = page.locator('[data-automation-id="createAccountLink"]')
@@ -488,11 +539,15 @@ def sign_in_or_create(page, email: str, ask, tracker, log) -> None:
             page.wait_for_timeout(800)
         password = new_password()
         PASSWORDS.set(site, email, password)
-        fill_auth(page, email, password, confirm=True)
-        checkbox = page.locator('[data-automation-id="createAccountCheckbox"]')
-        if checkbox.count():
-            checkbox.first.set_checked(True, force=True)
-        press(page, "createAccountSubmitButton")
+        try:
+            fill_auth(page, email, password, confirm=True)
+            checkbox = page.locator('[data-automation-id="createAccountCheckbox"]')
+            if checkbox.count():
+                checkbox.first.set_checked(True, force=True)
+            press(page, "createAccountSubmitButton", "Create Account")
+        except Exception:
+            PASSWORDS.forget(site, email)  # No account was made: the next try creates one again.
+            raise
         page.wait_for_timeout(2500)
         text = visible_text(page)
         if EXISTS.search(text):
@@ -511,15 +566,15 @@ def sign_in_or_create(page, email: str, ask, tracker, log) -> None:
             link.first.click()
             page.wait_for_timeout(800)
         fill_auth(page, email, password, confirm=False)
-        press(page, "signInSubmitButton")
+        press(page, "signInSubmitButton", "Sign In")
         settle(page)
     if at_gate(page):
         text = visible_text(page)
-        if VERIFY.search(text):
+        if VERIFY.search(text) or just_created:
             ask(f"Workday ({site}) wants you to verify {email} before signing in. Click the link in "
                 "the email, then reply 'done'.")
             fill_auth(page, email, password, confirm=False)
-            press(page, "signInSubmitButton")
+            press(page, "signInSubmitButton", "Sign In")
             settle(page)
     if at_gate(page):
         raise FillError("account", "Workday sign-in",
@@ -530,15 +585,38 @@ def fill_auth(page, email: str, password: str, confirm: bool) -> None:
     def field(auto_id):
         return page.locator(f'input[data-automation-id="{auto_id}"]:visible')
 
+    if not field("email").count():
+        # Newer Workday sign-in boxes first offer Google/Apple/email: pick email.
+        for picker in ('[data-automation-id="SignInWithEmailButton"]',
+                       'button:has-text("Sign in with email")', 'button:has-text("Sign In with Email")',
+                       'button:has-text("Continue with email")'):
+            button = page.locator(picker)
+            if button.count() and button.first.is_visible():
+                button.first.click()
+                page.wait_for_timeout(1200)
+                break
+        if not field("email").count():
+            try:
+                field("email").first.wait_for(timeout=8000)
+            except PlaywrightError:
+                seen = page.evaluate("""() => [...document.querySelectorAll('input,button,a[role=button]')]
+                    .filter(e => e.offsetParent !== null)
+                    .map(e => `${e.tagName.toLowerCase()}[${e.getAttribute('data-automation-id') || e.name || e.type || ''}]`
+                              + (e.innerText ? ':' + e.innerText.trim().slice(0, 30) : ''))
+                    .slice(0, 25).join(' | ')""")
+                raise FillError("account", "Workday sign-in",
+                                f"no email box on the sign-in page ({page.url[:80]}). Visible: {seen}") from None
     field("email").first.fill(email)
     field("password").first.fill(password)
     if confirm and field("verifyPassword").count():
         field("verifyPassword").first.fill(password)
 
 
-def press(page, auto_id: str) -> None:
+def press(page, auto_id: str, text: str | None = None) -> None:
     """Workday covers its auth buttons with a click_filter overlay; click that when present."""
     button = page.locator(f'[data-automation-id="{auto_id}"]')
+    if not button.count() and text:
+        button = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(text)}\s*$", re.I))
     overlay = button.locator("xpath=..").locator('[data-automation-id="click_filter"]')
     target = overlay.first if overlay.count() else button.first
     target.click(force=True)
@@ -596,28 +674,28 @@ def walk(page, packet: dict, files: dict, ask, *, email: str, tracker, before_fi
         recover(page)
         name = step(page) or f"page {len(seen_steps) + 1}"
         seen_steps.append(name)
-        fields = page_fields(page)
-        new = []
-        for field in fields:
-            answer = approved.get(field["key"]) or by_label.get(clean(field["label"]).lower())
-            value = answer.get("value") if answer else None
-            if value in (None, "", []):
-                value = known(field)
-            if value in (None, "", []):
-                if field["required"] and not filled(page, field):
-                    new.append({**field, "section": name})
-                continue
-            try:
-                fill_field(page, field, value, files)
-            except FillError as error:
-                # The approved answer isn't possible on this site (e.g. not an option).
-                new.append({**field, "section": name, "note": f"Couldn't use {value!r}: {error.problem}",
-                            "rejected": value, **({"options": error.options, "kind": "select"}
-                                                  if error.options else {})})
+        new, done_keys = [], set()
+        # Answers can reveal follow-up questions (sponsorship details, "if yes, explain"):
+        # look at the page again after each pass until nothing new appears.
+        for _pass in range(4):
+            fields = [f for f in page_fields(page) if f["key"] not in done_keys]
+            if not fields:
+                break
+            done_keys.update(f["key"] for f in fields)
+            fill_pass(page, fields, approved, by_label, known, files, name, new)
+            page.wait_for_timeout(600)
         if new:
             return {"status": "new_questions", "fields": new,
                     "detail": f"{len(new)} new question(s) on “{name}”."}
         footer = page.locator(FOOTER).first
+        if not footer.count():
+            # Some tenants label the footer differently: find it by its words.
+            footer = page.get_by_role("button", name=re.compile(
+                r"^\s*(save and continue|continue|next|submit|review)\s*$", re.I)).last
+        if not footer.count():
+            buttons = page.evaluate("""() => [...document.querySelectorAll('button')].filter(b => b.offsetParent)
+                .map(b => (b.getAttribute('data-automation-id') || '') + ':' + b.innerText.trim().slice(0, 25)).slice(-12)""")
+            return {"status": "needs_you", "detail": f"No Next or Submit button on “{name}”. Buttons: {buttons}"}
         label = clean(footer.inner_text())
         if re.search(r"submit", label, re.I):
             before_final()
@@ -632,6 +710,26 @@ def walk(page, packet: dict, files: dict, ask, *, email: str, tracker, before_fi
             return {"status": "needs_you",
                     "detail": f"Workday didn't accept “{name}”: " + "; ".join(problems[:4])}
     return {"status": "needs_you", "detail": "Too many pages; finish in the Chrome window."}
+
+
+def fill_pass(page, fields, approved, by_label, known, files, name, new) -> None:
+    """Fill the fields given; collect the ones with no usable answer in `new`."""
+    for field in fields:
+        answer = approved.get(field["key"]) or by_label.get(clean(field["label"]).lower())
+        value = answer.get("value") if answer else None
+        if value in (None, "", []):
+            value = known(field)
+        if value in (None, "", []):
+            if field["required"] and not filled(page, field):
+                new.append({**field, "section": name})
+            continue
+        try:
+            fill_field(page, field, value, files)
+        except FillError as error:
+            # The approved answer isn't possible on this site (e.g. not an option).
+            new.append({**field, "section": name, "note": f"Couldn't use {value!r}: {error.problem}",
+                        "rejected": value, **({"options": error.options, "kind": "select"}
+                                              if error.options else {})})
 
 
 def filled(page, field: dict) -> bool:

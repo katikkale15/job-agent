@@ -41,6 +41,38 @@ def norm(text: str) -> str:
     return re.sub(r"[^a-z0-9+]+", " ", (text or "").lower()).strip()
 
 
+DEGREE_LEVELS = [  # (your degree as resumes write it, the word forms use, fuller names to prefer)
+    (r"^(ms|m s|msc|m sc|mse|meng|m eng|ma|m a|mtech|m tech|master)", "Master",
+     ["master of science", "master s degree", "masters degree", "master s", "masters"]),
+    (r"^(bs|b s|bsc|b sc|be|b e|btech|b tech|ba|b a|beng|b eng|bachelor)", "Bachelor",
+     ["bachelor of technology", "bachelor of engineering", "bachelor of science", "bachelor s degree",
+      "bachelors degree", "bachelor s", "bachelors"]),
+    (r"^(phd|ph d|doctor)", "Doctor", ["doctor of philosophy", "phd", "ph d", "doctorate"]),
+]
+
+
+def degree_level(wanted: str) -> tuple[str, list[str]] | None:
+    """"MS" → ("Master", fuller names): forms list "Master's Degree", resumes say "MS"."""
+    said = norm(wanted)
+    for pattern, word, names in DEGREE_LEVELS:
+        if re.match(pattern + r"\b", said):
+            return word, names
+    return None
+
+
+def degree_option(options: list[str], wanted: str) -> int | None:
+    """The form's option for your degree's level, preferring the fullest matching name."""
+    level = degree_level(wanted)
+    if not level:
+        return None
+    texts = [norm(o) for o in options]
+    for name in level[1]:
+        hits = [i for i, t in enumerate(texts) if t.startswith(name)]
+        if hits:
+            return min(hits, key=lambda i: len(texts[i]))
+    return None
+
+
 def pick_option(options: list[str], wanted: str, loose: bool) -> int | None:
     target = norm(wanted)
     texts = [norm(o) for o in options]
@@ -99,6 +131,8 @@ def fill_all(page, packet: dict, files: dict, fill_field) -> None:
         try:
             fill_field(page, answer, answer["value"], files)
         except FillError as error:
+            if error.problem == "not on the page" and not answer.get("required"):
+                continue  # An optional question the live form no longer shows (e.g. a voluntary EEO one).
             failed.append(error)
     if len(failed) == 1:
         raise failed[0]
@@ -109,9 +143,12 @@ def fill_all(page, packet: dict, files: dict, fill_field) -> None:
 
 def type_into(locator, value: str, field: dict) -> None:
     locator.scroll_into_view_if_needed(timeout=5000)
-    locator.fill(text_value(value))
+    text = text_value(value)
+    if locator.get_attribute("type") == "number":  # A phone or count box that takes digits only.
+        text = re.sub(r"[^0-9.]", "", text)
+    locator.fill(text)
     locator.evaluate("el => el.dispatchEvent(new Event('blur', {bubbles: true}))")
-    if not same_text(locator.input_value(), value):
+    if not same_text(locator.input_value(), text):
         raise FillError(field["key"], field["label"], "value didn't stick")
 
 
@@ -212,7 +249,7 @@ def wait_for_result(page, ask, *, before: str, done_url: tuple[str, ...] = (), e
     # Postings often say "Thank you for your interest" above the form itself, so only a
     # confirmation that wasn't on the page before submit was clicked counts.
     already = set(confirmations(before))
-    deadline = time.time() + timeout
+    deadline, asked = time.time() + timeout, 0.0
     while time.time() < deadline:
         page.wait_for_timeout(1000)
         text = visible_text(page)
@@ -222,7 +259,9 @@ def wait_for_result(page, ask, *, before: str, done_url: tuple[str, ...] = (), e
         if LIMIT_REACHED.search(text):
             return {"status": "needs_you", "limit": True,
                     "detail": f"The site says: {first_line(LIMIT_REACHED, text)}"}
-        if resubmit and SECURITY_CODE.search(text) and page.locator("input:visible").count():
+        if (resubmit and SECURITY_CODE.search(text) and page.locator("input:visible").count()
+                and time.time() - asked > 20):  # After a code, give the site time to check it before asking again.
+            asked = time.time()
             code = ask("The site emailed you a security code for this application. "
                        "Enter it here.").strip()
             enter_code(page, code)

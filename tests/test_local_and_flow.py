@@ -262,3 +262,45 @@ def test_a_phd_dealbreaker_must_say_phd():
     assert not prepare.stands("phd_only", "Currently pursuing a Undergraduate degree", ["Summer 2027"])
     assert prepare.stands("phd_only", "Currently enrolled in a Doctorate Degree program", ["Summer 2027"])
     assert prepare.stands("phd_only", "Ph.D. student in related fields", ["Summer 2027"])
+
+
+def test_a_cover_letter_is_a_plain_business_letter():
+    from job_agent import latex, style
+
+    text = "Dear Hiring Manager,\n\nFirst paragraph.\n\nSecond paragraph.\n\nSincerely,\nAda Lovelace"
+    tex = latex.letter_tex(text, {"name": "Ada Lovelace", "email": "ada@example.com", "address": "1 Main St"},
+                           {"company": "Acme", "location": "New York, NY", "title": "Data Intern"}, "June 1, 2027")
+    assert "June 1, 2027" in tex and "Acme" in tex and "Re: Data Intern" in tex
+    assert r"Sincerely,\\[30pt]" in tex and tex.count("Ada Lovelace") == 2  # sender block and signature
+    assert "Second paragraph." in tex and "fontawesome" not in tex
+    assert latex.letter_parts("Dear X,\n\nBody.\n\nBest regards, Ada", "Ada")[2] == "Best regards,"
+    assert any("quoted back" in p for p in style.problems(
+        'Dear X,\n\nOne line in the posting stood out to me: "establish baselines."', letter=True))
+
+
+def test_a_degree_abbreviation_picks_the_forms_degree_name():
+    from job_agent.forms import degree_option
+
+    options = ["High School", "Associate's Degree", "Bachelor's Degree", "Master's Degree", "Doctor of Philosophy (Ph.D.)"]
+    assert options[degree_option(options, "MS")] == "Master's Degree"
+    assert options[degree_option(options, "B.Tech")] == "Bachelor's Degree"
+    assert degree_option(["Bachelor of Science", "Bachelor of Technology"], "B.Tech") == 1
+    assert degree_option(options, "Diploma") is None
+
+
+def test_history_answers_that_mix_up_entries_block_approval():
+    from job_agent.packets import history_problems
+
+    profile = {"education": [
+        {"school": "New York University", "degree": "MS", "start": "September 2026", "graduation": "April 2028"},
+        {"school": "Vellore Institute of Technology", "degree": "B.Tech", "start": "August 2021", "graduation": "May 2025"}]}
+    a = lambda label, value: {"label": label, "value": value}
+    assert history_problems([a("Name and location of College", "New York University, New York, NY"),
+                             a("Did you graduate?", "Yes")], profile)
+    assert not history_problems([a("Name and location of College", "Vellore Institute of Technology, Chennai"),
+                                 a("Did you graduate?", "Yes")], profile)
+    assert history_problems([a("Dates of Employment (month/year - month/year)", "01/2025 - 09/2025"),
+                             a("Why did you leave this job?", "Still employed")], profile)
+    assert history_problems([a("Start Date Year", "2026"), a("End Date Year", "2025")], profile)
+    assert not history_problems([a("Start Date Year", "2026"), a("End Date Year", "2028")], profile)
+    assert history_problems([a("Please select the highest educational degree you have earned.", "Master's")], profile)

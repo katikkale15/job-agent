@@ -362,3 +362,13 @@ def test_a_polite_client_waits_out_429(monkeypatch):
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: next(answers))
     with sources.http(polite=True) as client:
         assert client.get("https://example.workday.test/x").text == "ok"
+
+
+def test_workday_boards_are_read_a_third_at_a_time():
+    from job_agent import sources
+
+    boards = [f"company{i}/careers" for i in range(300)]
+    days = [[b for b in boards if sources.in_rotation(b, day)] for day in (0, 1, 2)]
+    assert all(60 < len(d) < 140 for d in days)                    # About a third each day.
+    assert sorted(sum(days, [])) == sorted(boards)                # Every board, once in 3 days.
+    assert days[0] == [b for b in boards if sources.in_rotation(b, 3)]  # The same third every 3 days.

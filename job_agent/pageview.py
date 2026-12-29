@@ -239,7 +239,51 @@ class PageView:
             self.page.keyboard.insert_text(text)
         else:
             locator.fill(text)
+            try:
+                typed = locator.input_value()
+            except PlaywrightError:
+                typed = text
+            if typed != text and text and "type=number" not in (locator.evaluate("el => 'type=' + el.type") or ""):
+                # Some masked inputs drop repeated letters from a pasted value: type it key by key.
+                locator.fill("")
+                locator.click()
+                self.page.keyboard.type(text, delay=60)
         locator.evaluate("el => el.dispatchEvent(new Event('blur', {bubbles: true}))")  # Validate on blur.
+
+    def enter_code(self, ref: str, code: str) -> None:
+        """A code split across one-character boxes gets a character per box; otherwise one fill."""
+        locator = self.locate(ref)
+        locator.scroll_into_view_if_needed(timeout=5000)
+        boxes = locator.evaluate(
+            """el => {
+                const short = e => e.tagName === 'INPUT' && e.offsetParent !== null
+                    && (e.maxLength === 1 || (e.size > 0 && e.size <= 2));
+                if (!short(el)) return 0;
+                let root = el.parentElement;
+                for (let i = 0; i < 6 && root; i++, root = root.parentElement) {
+                    const all = [...root.querySelectorAll('input')].filter(short);
+                    if (all.length > 1) {
+                        all.forEach((e, n) => e.setAttribute('data-agent-code-box', String(n)));
+                        return all.length;
+                    }
+                }
+                return 0;
+            }""")
+        if boxes > 1:
+            frame = self.refs[str(ref)]
+            for index, char in enumerate(code[:boxes]):
+                box = frame.locator(f'[data-agent-code-box="{index}"]').first
+                box.click()
+                box.fill(char)
+            frame.locator(f'[data-agent-code-box="{min(len(code), boxes) - 1}"]').first.evaluate(
+                "el => el.dispatchEvent(new Event('blur', {bubbles: true}))")
+            return
+        self.fill(ref, code)
+        if len(locator.input_value()) < len(code):
+            # Boxes that cap each input at one character and move focus as you type.
+            locator.fill("")
+            locator.click()
+            self.page.keyboard.type(code, delay=80)
 
     def select(self, ref: str, option: str) -> str:
         locator = self.locate(ref)

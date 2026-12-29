@@ -205,12 +205,67 @@ def resume_tex(doc: dict, contact: dict, pages: int = 1) -> str:
             + "\n\n" + body + "\n\n\\end{document}\n")
 
 
-def letter_tex(text: str, contact: dict) -> str:
-    """A cover letter in the same style: your header, then the letter's paragraphs."""
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
-    body = "\n\n".join(r"\noindent " + inline(" ".join(p.splitlines())) for p in paragraphs)
-    return (preamble(1) + CLEAN_TEXT + "\n\\begin{document}\n\n" + header(contact) + "\n\n\\vspace{10pt}\n"
-            r"\setlength{\parskip}{8pt}" + "\n" + body + "\n\n\\end{document}\n")
+LETTER_PREAMBLE = r"""\documentclass[letterpaper,11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{charter}
+\usepackage[hidelinks]{hyperref}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{10pt}
+\raggedright"""
+
+CLOSINGS = re.compile(r"^(sincerely|best regards|kind regards|regards|best|thank you|thanks|warm regards|respectfully)\b"
+                      r"[^\n]*?,", re.I)
+
+
+def letter_parts(text: str, name: str) -> tuple[str, list[str], str]:
+    """(greeting, body paragraphs, closing word): the model's sign-off lines are set apart again."""
+    paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    greeting = paragraphs.pop(0) if paragraphs and paragraphs[0].lower().startswith("dear") else ""
+    closing = "Sincerely,"
+    while paragraphs:
+        last = paragraphs[-1]
+        found = CLOSINGS.match(last)
+        if found:
+            closing = found.group(0)
+            paragraphs.pop()
+            break
+        if name and last.strip().lower() == name.lower():
+            paragraphs.pop()
+            continue
+        break
+    return greeting, paragraphs, closing
+
+
+def letter_tex(text: str, contact: dict, to: dict | None = None, day: str | None = None) -> str:
+    """A plain business letter: your name and contact lines, the date, the company, then the letter."""
+    from datetime import date
+
+    name = contact.get("name", "")
+    to = to or {}
+    lines = [contact.get("address") or contact.get("location") or "",
+             " | ".join(escape(contact[k]) for k in ("phone",) if contact.get(k))
+             + (" | " if contact.get("phone") and contact.get("email") else "")
+             + (rf"\href{{mailto:{contact['email']}}}{{{escape(contact['email'])}}}" if contact.get("email") else "")]
+    links = []
+    for key in ("linkedin", "github", "website"):
+        if contact.get(key):
+            shown = re.sub(r"^https?://(www\.)?", "", contact[key]).rstrip("/")
+            links.append(rf"\href{{{contact[key]}}}{{{escape(shown)}}}")
+    sender = [rf"{{\large\bfseries {escape(name)}}}"] + [escape(lines[0])] * bool(lines[0]) + [lines[1]] * bool(lines[1])
+    if links:
+        sender.append(r"{\small " + " | ".join(links) + "}")
+    when = day or date.today().strftime("%B %-d, %Y")
+    recipient = ["Hiring Manager"] + [escape(to[k]) for k in ("company", "location") if to.get(k)]
+    greeting, body, closing = letter_parts(text, name)
+    parts = [LETTER_PREAMBLE, r"\begin{document}", "", r"\\ ".join(sender), "", escape(when), "",
+             r"\\ ".join(recipient)]
+    if to.get("title"):
+        parts += ["", rf"\textbf{{Re: {escape(to['title'])}}}"]
+    parts += ["", inline(greeting or "Dear Hiring Manager,")] + sum(([""] + [inline(p)] for p in body), [])
+    parts += ["", escape(closing) + r"\\[30pt]", escape(name), "", r"\end{document}", ""]
+    return "\n".join(parts)
 
 
 def s_has_content(sec: dict) -> bool:

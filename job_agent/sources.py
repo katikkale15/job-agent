@@ -9,11 +9,13 @@ Simplify publishes its lists as JSON (.github/scripts/listings.json), so no
 table parsing. Downloads use ETags, so an unchanged list costs one request.
 """
 
+import hashlib
 import html
 import json
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlsplit
 
 from . import config, filters, salary
@@ -488,6 +490,20 @@ def read_boards(client, todo: list[tuple[str, dict]], fields: list[str], counts:
     return [job for board_jobs in each_board(client, todo, fields, counts, log, names) for job in board_jobs]
 
 
+# Workday: 1,422 boards read 8 at a time in one refresh got this computer refused (429) by every
+# Workday site for over a day, postings included. Each refresh reads a third of them (each board
+# every 3 days), at most 2 at a time.
+ROTATED = {"workday": 3}
+GENTLE = {"workday": threading.BoundedSemaphore(2)}
+
+
+def in_rotation(board: str, day: int | None = None, ats: str = "workday") -> bool:
+    """Whether this board is read today: a stable share of the boards, a different one each day."""
+    every = ROTATED[ats]
+    day = date.today().toordinal() if day is None else day
+    return int(hashlib.sha1(board.encode()).hexdigest(), 16) % every == day % every
+
+
 def each_board(client, todo: list[tuple[str, dict]], fields: list[str], counts: dict, log=print,
                names: dict | None = None):
     """The postings in your fields, board by board as each finishes (a slow one holds up nothing)."""
@@ -499,6 +515,9 @@ def each_board(client, todo: list[tuple[str, dict]], fields: list[str], counts: 
             refused[ats] += 1
             return ats, row, None, None
         try:
+            if ats in GENTLE:
+                with GENTLE[ats]:
+                    return ats, row, BOARD_FEEDS[ats](client, row["board"]), None
             return ats, row, BOARD_FEEDS[ats](client, row["board"]), None
         except Exception as error:  # noqa: BLE001 - one bad board shouldn't stop a refresh.
             if getattr(getattr(error, "response", None), "status_code", None) == 429:
@@ -628,7 +647,8 @@ def refresh(tracker, profile: dict, boards: bool = False, log=print, progress=No
         if lists_read:
             lists_read()
         if boards:
-            todo = [(ats, row) for ats in BOARD_FEEDS for row in companies.boards(ats)]
+            todo = [(ats, row) for ats in BOARD_FEEDS for row in companies.boards(ats)
+                    if ats not in ROTATED or in_rotation(row["board"])]
             batch = []
             for done, board_jobs in enumerate(each_board(client, todo, fields, counts, log, names), 1):
                 batch += board_jobs

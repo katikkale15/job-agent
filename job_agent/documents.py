@@ -230,14 +230,15 @@ def save_resume(printer, folder: Path, stem: str, doc: dict, contact: dict, page
             "trimmed": removed, "doc": doc}  # doc: what was printed, after fitting (not kept in the packet's documents).
 
 
-def save_letter(printer, folder: Path, stem: str, text: str, contact: dict, title: str) -> dict:
+def save_letter(printer, folder: Path, stem: str, text: str, contact: dict, title: str,
+                to: dict | None = None) -> dict:
     from . import latex
 
     if not latex.available():
         return save(printer, folder, stem, text, title)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{stem}.md").write_text(text, encoding="utf-8")
-    tex = latex.letter_tex(text, contact)
+    tex = latex.letter_tex(text, contact, to)
     (folder / f"{stem}.tex").write_text(tex, encoding="utf-8")
     count = latex.compile_pdf(tex, folder / f"{stem}.pdf")
     return {"markdown": str(folder / f"{stem}.md"), "pdf": str(folder / f"{stem}.pdf"), "pages": count}

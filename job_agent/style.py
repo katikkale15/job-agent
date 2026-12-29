@@ -15,7 +15,8 @@ WORDS = ["delve", "pivotal", "crucial", "robust", "seamless", "tapestry", "testa
 PHRASES = ["i am confident", "i'm confident that", "valuable asset", "unique blend", "proven track record",
            "hit the ground running", "meaningful impact", "at the intersection of", "i hope this finds you",
            "look forward to the opportunity", "excited to apply", "eager to contribute",
-           "make a difference", "fast-paced environment"]
+           "make a difference", "fast-paced environment", "stood out to me", "caught my eye", "drew me to",
+           "really resonated", "speaks to me"]
 OPENERS = re.compile(r"^\W*(i am|i'm) (writing|applying|excited|thrilled|reaching out)|^\W*i would like to apply|"
                      r"express my (strong )?interest", re.I)
 SHAPES = {
@@ -25,6 +26,8 @@ SHAPES = {
     "a trailing \"-ing\" clause claiming significance": r", (highlighting|underscoring|showcasing|demonstrating|"
                                                       r"reflecting|fostering|ensuring) (my|the|a|how|that|its)\b",
     "\"serves as\" or \"stands as\" for \"is\"": r"\b(serves|stands) as\b",
+    "the posting quoted back (\"One line in the posting...: '...'\")": r"(posting|description|listing)[^.\n]{0,60}:\s*[\"\u201c]",
+    "an \"Instead of X, I Y\" setup": r"(^|[.!?]\s+)Instead of [^.?!]{0,60}, I\b",
 }
 
 

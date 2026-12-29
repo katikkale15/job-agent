@@ -15,7 +15,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .pageview import goto
-from .forms import (Closed, FillError, fill_all, same_text, text_value, answered, clean, norm, pick_option,  # noqa: F401
+from .forms import (Closed, FillError, fill_all, same_text, text_value, answered, clean, norm, pick_option, degree_level, degree_option,  # noqa: F401
                     unexpected, visible_text, wait_for_result)
 
 API = "https://boards-api.greenhouse.io/v1/boards"
@@ -289,10 +289,13 @@ def choose(page, field: dict, value: str) -> str:
     """Pick the option matching `value`; returns the option's full text."""
     key = field["key"]
     box = page.locator(f'[id="{key}"]')
+    if not box.count():
+        raise FillError(key, field["label"], "not on the page")
     box.scroll_into_view_if_needed(timeout=5000)
     box.click()
     loose = field["kind"] == "search"
-    box.press_sequentially(value[:40], delay=25)
+    level = degree_level(value) if key.startswith("degree--") else None
+    box.press_sequentially((level[0] if level else value)[:40], delay=25)
     listbox = page.locator(f'[id="react-select-{key}-listbox"]')
     deadline = time.time() + (6 if loose else 3)
     index = None
@@ -301,7 +304,10 @@ def choose(page, field: dict, value: str) -> str:
             options = listbox.locator('[role="option"]').all_inner_texts()
         except Exception:  # noqa: BLE001 - menu re-rendering.
             options = []
-        index = pick_option([clean(o) for o in options], value, loose)
+        texts = [clean(o) for o in options]
+        index = pick_option(texts, value, loose)
+        if index is None and level:  # "MS" → "Master's Degree"
+            index = degree_option(texts, value)
         if index is not None:
             break
         time.sleep(0.4)

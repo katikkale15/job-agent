@@ -126,7 +126,7 @@ def with_known_answers(fields: list[dict], packet: dict) -> dict:
         if field["key"] in have:
             continue
         known = bank.get(answers.fingerprint(field))
-        if known:
+        if known and not answers.ROW_SPECIFIC.search(field["label"].strip()):
             packet["answers"].append({**field, "fingerprint": answers.fingerprint(field),
                                       "value": known["value"], "source": "approved earlier",
                                       "note": "Added at submit time."})
