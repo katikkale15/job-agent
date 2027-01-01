@@ -8,7 +8,11 @@ the next; stop and ask if one fails. Leave the Claude sign-in, resume upload and
 
 ## Rules
 - Never press Submit or submit an application for the person; never skip the review page. The person
-  presses **Submit application** for every one.
+  presses **Submit application** for every one. The one exception, chosen by the person: the
+  autopilot (`scripts/autopilot.py`), which the person starts and stops, may submit on Workday,
+  Greenhouse, Lever and Ashby only, and only an application that passes every check and the audit
+  (`job_agent/audit.py`: rules in code, then a second model). Claude may start or stop it when the
+  person asks. Anything flagged, and anything on another system, waits for the person.
 - Never solve or work around CAPTCHAs; never scrape LinkedIn.
 - `profile/`, `data/` and `.env` hold personal data: they are gitignored. Never commit them, never paste
   their contents into issues or outside services.

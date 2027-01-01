@@ -148,7 +148,7 @@ def for_job(profile: dict, job: dict) -> dict:
 def letter_mode(profile: dict, settings) -> str:
     """When to write cover letters: the Search page's choice, else COVER_LETTER from .env."""
     mode = (profile.get("preferences") or {}).get("cover_letter")
-    return mode if mode in ("always", "required", "never") else settings.cover_letter
+    return mode if mode in ("always", "required", "never", "tiered") else settings.cover_letter
 
 
 def fit_threshold(profile: dict, settings) -> int:

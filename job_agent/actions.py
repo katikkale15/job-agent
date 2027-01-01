@@ -125,19 +125,35 @@ def prepare_link(tracker, url: str) -> tuple[int, bool, str]:
     return job_id, True, "Preparing the job from your link. Its page shows each step as it happens."
 
 
+# Free, before any model call: titles that can't be a fit for a master's student on F-1.
+HARD_TITLE = re.compile(r"\b(ph\.?d|doctoral|postdoc|clearance|cleared|ts/sci|u\.?s\.? citizens?|senior|staff|"
+                        r"principal|lead|manager|director|new grad|full[- ]time)\b", re.I)
+NO_SPONSOR = re.compile(r"sponsor|cpt|opt\b|citizen|work authori", re.I)
+
+
+def refused_sponsorship(tracker, known) -> set:
+    """Companies where a posting was already set aside for ruling out CPT/OPT or sponsorship:
+    their other postings almost always say the same, so none is read again."""
+    rows = tracker.db.execute("SELECT company, company_id, reason FROM jobs WHERE status = 'filtered_out'"
+                              " AND reason IS NOT NULL").fetchall()
+    return {r["company_id"] or known.resolve(r["company"]) for r in rows if NO_SPONSOR.search(r["reason"])}
+
+
 def top_picks(tracker, settings, count: int) -> tuple[list[dict], list[dict]]:
     """The best-ranked found jobs to prepare: one per role and one per company (several at one
     company would use up its limit at once), none at a company already at its limit, and none
     the route says to think twice about. Returns (picks, passed over as not worth it)."""
     from . import strategy, systems
 
-    found = [j for j in tracker.with_status("found") if j["ats"] in systems.SUPPORTED]
+    found = [j for j in tracker.with_status("found") if j["ats"] in systems.SUPPORTED
+             and not HARD_TITLE.search(j["title"] or "")]
     advisor, picks, passed, taken, known = strategy.Advisor(tracker, settings), [], [], set(), companies.Companies()
+    no_sponsor = refused_sponsorship(tracker, known)
     for job, _ in matching.grouped(found):  # One per role, best first.
         if len(picks) == count:
             break
         company_id = job["company_id"] or known.resolve(job["company"])
-        if company_id in taken or companies.cap_problem(tracker, company_id, settings, job["id"]):
+        if company_id in taken or company_id in no_sponsor or companies.cap_problem(tracker, company_id, settings, job["id"]):
             continue
         advice = advisor.advise(job)
         if advice and advice["route"] == "think_twice":

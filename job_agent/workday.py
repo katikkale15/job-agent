@@ -717,6 +717,11 @@ def fill_pass(page, fields, approved, by_label, known, files, name, new) -> None
     for field in fields:
         answer = approved.get(field["key"]) or by_label.get(clean(field["label"]).lower())
         value = answer.get("value") if answer else None
+        if field["key"].startswith("formField-dateSignedOn|"):  # A signature is dated the day it's sent.
+            from datetime import date
+            part = field["key"].split("|")[-1]
+            value = {"month": f"{date.today().month:02d}", "day": f"{date.today().day:02d}",
+                     "year": str(date.today().year)}.get(part, value)
         if value in (None, "", []):
             value = known(field)
         if value in (None, "", []):

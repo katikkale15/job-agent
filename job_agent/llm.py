@@ -52,7 +52,9 @@ TASKS = {
     "outreach": ("best", "medium"),            # emails and LinkedIn notes to people at the company
     "first_read": ("standard", "medium"),      # a hiring manager's read: a different model from the writer's
     "ats_keywords": ("standard", "low"),       # a posting's search keywords, for `job-agent ats` (prepare gets them with the fit check)
-    "prescreen": ("light", "low"),             # the local model's quick first look, before the full fit check
+    "prescreen": ("light", "low"),
+    "audit": ("standard", "medium"),          # a second model reads every answer before an unattended send
+    "triage": ("light", "low"),              # a short dossier and the posting: sets aside clear misses cheaply             # the local model's quick first look, before the full fit check
 }
 DEFAULT_TASK = ("standard", "medium")
 # Per million tokens (input, output), for the spending cap. Cache reads cost a tenth of input.
